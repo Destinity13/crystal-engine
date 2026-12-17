@@ -365,7 +365,7 @@ public:
                     bool bigFertig = false, geteilt = false; uint32_t bigW = 0, bigH = 0;
                     if (grossDirekt && !presentSync)
                     {
-                        m_pres1 = -1;   // the 1x-only ring slot (below) is stale once this path runs
+                        m_pres1 = -1; m_last1Dim[0] = m_last1Dim[1] = 0;   // the 1x-only ring slot (below) is stale once this path runs
                         int t1 = -1, t2 = -1, ks = -1; uint32_t w1 = 0, h1 = 0, W2 = 0, H2 = 0;
                         // zero copy (M2): the real-size picture goes into a slot shared with the window; only the 1x picture
                         // still comes back (for the CPU side); the previous slot is handed to the bridge once the GPU is done
@@ -390,7 +390,14 @@ public:
                         bool ok = false;
                         if (m_pres[0] >= 0 && (m_pres[1] >= 0 || geteilt))
                             call([&] { const bool a = m_gpu.presentPollPtr(m_pres[0], m_presentBuf, true, m_presPtr, m_presBytes); const bool b = geteilt || m_gpu.presentPollPtr(m_pres[1], m_bigBuf, true, m_bigPtr, m_bigBytes); ok = a && b; });
-                        if (!ok)   // first frame (or a lost slot): take this one now
+                        // 17 Dec 2026 evening (j4870, picture read-backs per frame: done already 0.00, waited 1.00, pollWait 4.2 ms at 6x):
+                        // the ring never started: the first frame took its picture at once and left no slot pending, so every
+                        // following frame did the same and the GL thread waited for the GPU each frame. Now a frame without a
+                        // pending slot shows the last picture once more and leaves its own slots pending; from then on it runs one
+                        // frame behind as meant. Only the very first picture is still taken at once.
+                        static const bool ringFix = [] { const char *e = std::getenv("TS2_GS_RINGFIX"); return !(e && *e == '0'); }();   // TS2_GS_RINGFIX=0 = the old (stuck) way, for A/B
+                        const bool haveLast = ringFix && !ok && m_presPtr && m_presDim[0] && m_presDim[1] && (geteilt || m_bigPtr);
+                        if (!ok && !haveLast)   // very first frame: take this one now
                         {
                             call([&] { m_gpu.presentPollPtr(t1, m_presentBuf, true, m_presPtr, m_presBytes); if (t2 >= 0) m_gpu.presentPollPtr(t2, m_bigBuf, true, m_bigPtr, m_bigBytes); });
                             m_presDim[0] = w1; m_presDim[1] = h1; m_presDim[2] = W2; m_presDim[3] = H2;
@@ -416,7 +423,9 @@ public:
                         });
                         if (t < 0) { m_pres1 = -1; call([&] { m_gpu.presentFrame(psm, fbp << 5, fbw, ox, oy, w, h, m_presentBuf); }); m_presPtr = m_presentBuf.data(); m_presBytes = m_presentBuf.size(); }
                         else if (ok) { w = m_pres1Dim[0]; h = m_pres1Dim[1]; m_pres1 = t; m_pres1Dim[0] = tw; m_pres1Dim[1] = th; }
+                        else if (std::getenv("TS2_GS_RINGFIX") == nullptr && m_presPtr && m_last1Dim[0] && m_last1Dim[1]) { w = m_last1Dim[0]; h = m_last1Dim[1]; m_pres1 = t; m_pres1Dim[0] = tw; m_pres1Dim[1] = th; }   // ring start (see the real-size path): the last picture once more
                         else { call([&] { m_gpu.presentPollPtr(t, m_presentBuf, true, m_presPtr, m_presBytes); }); w = tw; h = th; m_pres1 = -1; }
+                        m_last1Dim[0] = w; m_last1Dim[1] = h;
                     }
                     bool anyColour = fbp != 0u;
                     for (size_t k = 0; !anyColour && m_presPtr && k + 4 <= m_presBytes; k += 4)
@@ -701,7 +710,7 @@ private:
     std::vector<uint8_t> m_bigBuf;
     const uint8_t *m_presPtr = nullptr, *m_bigPtr = nullptr; size_t m_presBytes = 0, m_bigBytes = 0;   // 16 Dec: shown pictures (mapped ring slot or the vectors)
     int m_shSlot = -1;   // zero copy: shared slot filled last frame, handed to the bridge when done
-    int m_pres[2] = {-1, -1}; uint32_t m_presDim[4] = {0, 0, 0, 0}; int m_pres1 = -1; uint32_t m_pres1Dim[2] = {0, 0};   // 17 Dec: the 1x picture's ring slot (no effects, no upscaling)   // pending read-backs of the shown picture (1x, real size)
+    int m_pres[2] = {-1, -1}; uint32_t m_presDim[4] = {0, 0, 0, 0}; int m_pres1 = -1; uint32_t m_pres1Dim[2] = {0, 0}, m_last1Dim[2] = {0, 0};   // 17 Dec: the 1x picture's ring slot (no effects, no upscaling)   // pending read-backs of the shown picture (1x, real size)
     double m_cadence = 0, m_drawEma = 0; uint64_t m_statBounds = 0, m_statShortBounds = 0, m_statNoJob = 0, m_statIb = 0, m_statThrottled = 0; std::atomic<uint64_t> m_statDropped{0}; std::atomic<uint64_t> m_shownCount{0}; std::chrono::steady_clock::time_point m_statSince = std::chrono::steady_clock::now();
 public:
     static std::atomic<bool> &interpOn() { static std::atomic<bool> b{false}; return b; }

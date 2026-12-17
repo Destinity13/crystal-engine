@@ -60,7 +60,7 @@ constexpr EGLenum EGL_OPENGL_API = 0x30A2, EGL_PLATFORM_SURFACELESS_MESA = 0x31D
     X(void, glCopyNamedBufferSubData, (GLuint, GLuint, GLintptr, GLintptr, GLsizeiptr)) X(void, glBindBufferBase, (GLenum, GLuint, GLuint)) \
     X(void, glDispatchCompute, (GLuint, GLuint, GLuint)) X(void, glMemoryBarrier, (GLbitfield)) X(GLint, glGetUniformLocation, (GLuint, const GLchar *)) \
     X(void, glUniform1uiv, (GLint, GLsizei, const GLuint *)) X(void, glFinish, ()) X(const GLubyte *, glGetString, (GLenum)) \
-    X(void, glGenQueries, (GLsizei, GLuint *)) X(void, glBeginQuery, (GLenum, GLuint)) X(void, glEndQuery, (GLenum)) X(void, glGetQueryObjectui64v, (GLuint, GLenum, GLuint64 *)) \
+    X(void, glGenQueries, (GLsizei, GLuint *)) X(void, glBeginQuery, (GLenum, GLuint)) X(void, glEndQuery, (GLenum)) X(void, glGetQueryObjectui64v, (GLuint, GLenum, GLuint64 *)) X(void, glQueryCounter, (GLuint, GLenum)) \
     X(GLsync, glFenceSync, (GLenum, GLbitfield)) X(GLenum, glClientWaitSync, (GLsync, GLbitfield, GLuint64)) X(void, glDeleteSync, (GLsync)) X(void, glFlush, ())
 // 17 Dec 2026, new own renderer (hardware path): drawing into real colour/depth targets with the GPU's rasterizer, depth test
 // and blending. Optional: when one is missing the hardware path stays off and the compute path draws as before.
@@ -350,7 +350,13 @@ public:
     bool singlePass = false;
     bool timing = true;   // GPU timer queries per pass (the game turns them off unless TS2_GS_STATS; collectQueries() must run)
     uint64_t flushWhy[4] = {0, 0, 0, 0};
-    double cpuSubmitMs = 0, cpuFlushMs = 0, gpuRasterMs = 0, gpuFeedbackMs = 0, gpuOpsMs = 0, gpuHwSyncMs = 0, gpuHwDrawMs = 0, gpuHwMiscMs[3] = {0, 0, 0};
+    double cpuSubmitMs = 0, cpuFlushMs = 0, gpuRasterMs = 0, gpuFeedbackMs = 0, gpuOpsMs = 0, gpuHwSyncMs = 0, gpuHwDrawMs = 0, gpuHwMiscMs[3] = {0, 0, 0}, gpuPresMs = 0;
+    // 17 Dec 2026 (6x: 4.3 ms renderer GPU time but ~10 ms GPU busy per frame): the shown picture's GPU time (scaling, FSR,
+    // effects, copy out) by two timestamps, not nested timer queries (the passes inside have their own)
+    std::vector<GLuint> tsFree; std::vector<std::pair<GLuint, GLuint>> tsPend; GLuint tsA = 0;
+    GLuint tsGet() { if (tsFree.empty()) { tsFree.resize(64); glGenQueries(64, tsFree.data()); } const GLuint q = tsFree.back(); tsFree.pop_back(); return q; }
+    void tsStart() { if (!timing || vk || !glQueryCounter) return; if (tsA) tsFree.push_back(tsA); tsA = tsGet(); glQueryCounter(tsA, 0x8E28 /* GL_TIMESTAMP */); }
+    void tsStop() { if (!tsA) return; const GLuint b = tsGet(); glQueryCounter(b, 0x8E28); tsPend.emplace_back(tsA, b); tsA = 0; }
     // 17 Dec evening (6x: the GL thread waited 8-10 ms per frame for the previous picture although the timed parts were ~4.7 ms):
     // more GPU timers, tags 5 odd primitives on the compute path, 6 depth fill, 7 GPU texture uploads
     bool tqBegin(uint8_t tag) { if (!timing || vk) return false; if (qUsed == queries.size()) { queries.resize(queries.size() + 256); qFeedback.resize(queries.size()); glGenQueries(256, queries.data() + qUsed); } qFeedback[qUsed] = tag; glBeginQuery(GL_TIME_ELAPSED, queries[qUsed++]); return true; }   // gpuOpsMs: memory operations (13 Dec, GL timer queries)
@@ -758,6 +764,8 @@ public:
         if (vk) { vk->collect(gpuRasterMs, gpuFeedbackMs); return; }
         for (size_t i = 0; i < qUsed; ++i) { GLuint64 ns = 0; glGetQueryObjectui64v(queries[i], GL_QUERY_RESULT, &ns); if (qFeedback[i] == 2u) { gpuOpsMs += double(ns) / 1e6; continue; } if (qFeedback[i] == 3u) { gpuHwSyncMs += double(ns) / 1e6; continue; } if (qFeedback[i] == 4u) { gpuHwDrawMs += double(ns) / 1e6; continue; } if (qFeedback[i] >= 5u && qFeedback[i] <= 7u) { gpuHwMiscMs[qFeedback[i] - 5u] += double(ns) / 1e6; continue; } gpuRasterMs += double(ns) / 1e6; if (qFeedback[i]) gpuFeedbackMs += double(ns) / 1e6; }
         qUsed = 0;
+        for (auto &pq : tsPend) { GLuint64 a = 0, b = 0; glGetQueryObjectui64v(pq.first, GL_QUERY_RESULT, &a); glGetQueryObjectui64v(pq.second, GL_QUERY_RESULT, &b); if (b > a) gpuPresMs += double(b - a) / 1e6; tsFree.push_back(pq.first); tsFree.push_back(pq.second); }
+        tsPend.clear();
     }
     void flush()
     {
@@ -826,7 +834,7 @@ public:
             if (m_hwLast) { m_hwLast->gen = m_pgCounter; if (m_hwLast->z && m_hwGlZ) m_hwLast->z->gen = m_pgCounter; }   // the target (and its depth, if this pass used it) and GS memory are in step again
             m_prims.clear(); m_states.clear(); m_stateIdx.clear(); m_tileOrder.clear(); m_writes.clear(); m_reads.clear(); m_cacheValid = false; m_passHasFeedback = false; m_fbB.on = false;
             m_hwGl.clear();
-            static long shown = 0; if (presentCount() - shown >= 600) { shown = presentCount(); std::fprintf(stderr, "[hwrt] passes in hardware %llu, primitives %llu, uploads %llu (colour %llu, depth %llu), resolves %llu (memory ops: all %llu, targeted %llu, sample 0 only %llu), direct display reads %llu (missed %llu), GPU ms draw %.0f sync %.0f odd %.0f zfill %.0f tex %.0f, GPU textures %llu (runs with one %llu)\n", (unsigned long long)hwPasses, (unsigned long long)hwPrimsDrawn, (unsigned long long)hwUploads, (unsigned long long)hwColUploads, (unsigned long long)hwZUploads, (unsigned long long)hwResolves, (unsigned long long)hwOpResolveAll, (unsigned long long)hwOpResolveHit, (unsigned long long)hwS0Resolves, (unsigned long long)hwDirectReads, (unsigned long long)hwDirectMiss, gpuHwDrawMs, gpuHwSyncMs, gpuHwMiscMs[0], gpuHwMiscMs[1], gpuHwMiscMs[2], (unsigned long long)hwTexMade, (unsigned long long)hwTexRuns);
+            static long shown = 0; if (presentCount() - shown >= 600) { shown = presentCount(); std::fprintf(stderr, "[hwrt] passes in hardware %llu, primitives %llu, uploads %llu (colour %llu, depth %llu), resolves %llu (memory ops: all %llu, targeted %llu, sample 0 only %llu), direct display reads %llu (missed %llu), GPU ms draw %.0f sync %.0f odd %.0f zfill %.0f tex %.0f present %.0f, GPU textures %llu (runs with one %llu)\n", (unsigned long long)hwPasses, (unsigned long long)hwPrimsDrawn, (unsigned long long)hwUploads, (unsigned long long)hwColUploads, (unsigned long long)hwZUploads, (unsigned long long)hwResolves, (unsigned long long)hwOpResolveAll, (unsigned long long)hwOpResolveHit, (unsigned long long)hwS0Resolves, (unsigned long long)hwDirectReads, (unsigned long long)hwDirectMiss, gpuHwDrawMs, gpuHwSyncMs, gpuHwMiscMs[0], gpuHwMiscMs[1], gpuHwMiscMs[2], gpuPresMs, (unsigned long long)hwTexMade, (unsigned long long)hwTexRuns);
                 std::fprintf(stderr, "[hwrt] split passes %llu (odd primitives on the compute path %llu; write-back by box %llu, whole %llu)\n", (unsigned long long)hwSplitPasses, (unsigned long long)hwSplitPrims, (unsigned long long)culBoxKnown, (unsigned long long)culBoxUnknown);
                 for (int i = 0; i < 32; ++i) if (m_opHitBy[i]) std::fprintf(stderr, "[hwrt]    targeted write-back before memory op %d: %llu\n", i, (unsigned long long)m_opHitBy[i]);
                 for (int i = 0; i < 32; ++i) if (m_opAllBy[i]) std::fprintf(stderr, "[hwrt]    full write-back before memory op %d: %llu\n", i, (unsigned long long)m_opAllBy[i]);
@@ -1688,6 +1696,7 @@ public:
         if (!r.map && r.cap < bytes) { r.cap = std::max<size_t>(bytes, 16); glNamedBufferData(r.buf, GLsizeiptr(r.cap), nullptr, 0x88E9 /* GL_STREAM_READ */); }
         r.bytes = bytes;
         if (bytes) glCopyNamedBufferSubData(bufs[src], r.buf, 0, 0, GLsizeiptr(bytes));
+        tsStop();
         r.fence = glFenceSync(0x9117 /* GL_SYNC_GPU_COMMANDS_COMPLETE */, 0);
         glFlush();
         return k;
@@ -1818,6 +1827,7 @@ public:
         glCopyNamedBufferSubData(bufs[src], sl.buf, 0, 0, GLsizeiptr(bytes));
         sl.w = ow; sl.h = oh;
         shotDump(src, ow, oh);
+        tsStop();
         sl.fence = glFenceSync(0x9117 /* GL_SYNC_GPU_COMMANDS_COMPLETE */, 0);
         glFlush();
         return k;
@@ -1841,6 +1851,7 @@ public:
         flush();
         HwRt *dt = hwDirectFind(psm, fbpBlock, fbw, ox, oy, w, h, gross && hires > 1u);
         if (!dt) hwResolvePending(nullptr);   // the shown picture reads GS memory (unless it comes straight from a target)
+        tsStart();
         src = 7;
         if (gross && hires > 1u)
         {
@@ -1996,7 +2007,7 @@ public:
     {
         std::vector<std::string> dirs;
         if (const char *e = std::getenv("TS2_GS_FXDIR"); e && *e) dirs.push_back(e);
-        for (const char *sub : {"/../effekte/", "/../effects/", "/effekte/", "/effects/"}) dirs.push_back(m_shaderDir + sub);
+        for (const char *sub : {"/../effekte/", "/../effects/", "/effekte/", "/effects/", "/../../SotC Recomp/tools/effekte/"}) dirs.push_back(m_shaderDir + sub);
         for (const std::string &d : dirs)
             for (const std::string &n : {name, alt})
             {

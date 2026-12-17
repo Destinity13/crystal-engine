@@ -1,6 +1,6 @@
 #pragma once
 // TS2 own renderer: Vulkan device (TS2_GS_API=vulkan). Same compute shaders as the OpenGL path, compiled to SPIR-V
-// ahead of time (tools/build_spirv.sh -> gs_shaders/spv). Runs the exact same command stream: buffer uploads,
+// ahead of time (tools/ts2gs/spv_bauen.sh -> gs_shaders/spv). Runs the exact same command stream: buffer uploads,
 // copies, dispatches and read-backs are recorded in order, each followed by a full memory barrier (what the GL
 // path's glMemoryBarrier calls do), and submitted in batches so the GPU starts early.
 // No Vulkan SDK needed at run time: the loader (libvulkan.so.1 / vulkan-1.dll) is opened with dlopen.
@@ -158,7 +158,7 @@ public:
     uint32_t program(const std::string &spvPath, const char *name)
     {
         FILE *f = std::fopen(spvPath.c_str(), "rb");
-        if (!f) { std::fprintf(stderr, "[ts2gs] %s: %s missing (tools/build_spirv.sh)\n", name, spvPath.c_str()); return 0; }
+        if (!f) { std::fprintf(stderr, "[ts2gs] %s: %s missing (tools/ts2gs/spv_bauen.sh)\n", name, spvPath.c_str()); return 0; }
         std::vector<uint32_t> code; uint32_t w;
         while (std::fread(&w, 4, 1, f) == 1) code.push_back(w);
         std::fclose(f);

@@ -7,7 +7,7 @@ The graphics heart of [Crystal Cut](https://github.com/Destinity13/TimeSplitters
 
 [![License](https://img.shields.io/badge/license-GPL--3.0-green?style=for-the-badge)](LICENSE)
 [![OpenGL](https://img.shields.io/badge/OpenGL-4.5-5586a4?style=for-the-badge&logo=opengl&logoColor=white)](#requirements)
-[![Ships in](https://img.shields.io/badge/ships%20in-Crystal%20Cut%201.6-e05d44?style=for-the-badge)](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.0-beta1)
+[![Ships in](https://img.shields.io/badge/ships%20in-Crystal%20Cut%201.6%20Beta%202c-e05d44?style=for-the-badge)](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.0-beta2c)
 [![Discord](https://img.shields.io/badge/Discord-join%20us-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/2pG9a8HNSh)
 
 [What it is](#what-it-is) · [Numbers](#numbers) · [How it works](#how-it-works) · [Inside the code](#inside-the-code) · [Roadmap](#roadmap) · [Credits](#credits)
@@ -15,7 +15,7 @@ The graphics heart of [Crystal Cut](https://github.com/Destinity13/TimeSplitters
 </div>
 
 > [!IMPORTANT]
-> **Crystal Engine is in production.** It draws every frame of [Crystal Cut 1.6 Beta](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.0-beta1) on Windows, Linux and the Steam Deck. This repository is its home from now on: the renderer, its shaders, the tools around it, and the plan to grow it into a complete toolkit for native PS2 ports.
+> **Crystal Engine is in production.** It draws every frame of [Crystal Cut 1.6 Beta 2c](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.0-beta2c) on Windows, Linux and the Steam Deck. This repository is its home from now on: the renderer, its shaders, the tools around it, and the plan to grow it into a complete toolkit for native PS2 ports.
 
 ## What it is
 
@@ -51,7 +51,11 @@ Measured in Crystal Cut on a Radeon RX 7900 XT, same level, same scripted 108 se
 
 <img src="docs/img/sync-work.png" width="100%" alt="Sync work cut: depth uploads, full write-backs, planes per read-back">
 
-**Steam Deck, 1x:** +8 % fps and a third fewer dips against the compute renderer. Async picture hand-over: lowest fps **34 > 42**.
+**Steam Deck, 1x (Beta 2c):** the finished picture is now really picked up one frame late, so the renderer thread never waits for the GPU (5.3 ms per frame before, 0 now). Game speed **54.6 > 59.9 fps** on average, worst moments **32 > 58 fps**, seconds below 58 fps **18 of 61 > 0 of 50**, GPU load **-25 %**, power **8.0 > 6.4 W**. The Deck now holds 60.
+
+**PC, same fix:** renderer thread wait per frame **4.2 > 0 ms** at 6x and **2.0 > 0 ms** at 4x, CPU time **-26 %** (4 runs, alternating), 6x frames over 20 ms **9 > 1**.
+
+**Nvidia:** the sync shader no longer uses double precision (consumer RTX cards run it at 1/64 speed). Depth stays exact: 24-bit depth fits a float.
 
 **Against PCSX2's hardware renderer** we are honest: at 4x PCSX2 still needs less from the GPU (6.7 % load against our 51 %). It has more than ten years of tuning. That gap is our roadmap.
 
@@ -112,6 +116,9 @@ Every knob is an environment switch (`TS2_GS_*`), so every change can be measure
 - [x] hardware path: render targets, rasterizer, depth, blending, GPU textures, sprites, lines, points
 - [x] split passes for odd primitives
 - [x] shared depth buffers, sample-0 read-backs, direct display (sync time -27 to -29 %)
+- [x] picture ring one frame behind for real: renderer thread wait -100 %, CPU -26 %, Steam Deck at 60
+- [x] no double precision in shaders (Nvidia)
+- [ ] zero copy on Windows (shared GPU memory through Win32 handles, like Linux already does)
 - [ ] self-reading effects (radar, screen effects) on the hardware path through texture copies
 - [ ] Vulkan version of the hardware path
 - [ ] 6x locked at 60 on strong cards, then 8x
