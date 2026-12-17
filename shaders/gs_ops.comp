@@ -1,0 +1,364 @@
+// TS2 own renderer: memory operations (port of GSCpuBackend UploadImage / PerformLocalToLocalTransfer /
+// ClearFramebuffer / LoadClutUnlocked / WriteVram). One thread per pixel or entry.
+layout(local_size_x = 64) in;
+layout(std430, binding = 6) readonly buffer Data { uint data[]; };
+layout(std430, binding = 7) buffer Temp { uint tmp[]; };
+layout(std430, binding = 16) buffer DecTex { uint decTex[]; };
+layout(std430, binding = 13) buffer OutPic { uint outPic[]; };   // 13 Dec: op 14 (display width resample)   // decoded static textures for the display samples (op 11)
+#ifdef VULKAN
+layout(push_constant) uniform PushP { uint P[16]; };
+#else
+uniform uint P[16];
+#endif
+// applyTexa of gs_raster.comp with TEXA as a parameter
+uint texaOp(uint psm, uint texel, uint texa)
+{
+    if (psm == PSM_CT32) return texel;
+    const uint ta0 = texa & 0xFFu, aem = (texa >> 8) & 1u, ta1 = (texa >> 16) & 0xFFu;
+    const bool rgbZero = (texel & 0xFFFFFFu) == 0u;
+    uint a = texel >> 24;
+    if (psm == PSM_CT24) a = (aem != 0u && rgbZero) ? 0u : ta0;
+    else if (psm == PSM_CT16 || psm == PSM_CT16S) a = ((a & 0x80u) != 0u) ? ta1 : ((aem != 0u && rgbZero) ? 0u : ta0);
+    return (texel & 0xFFFFFFu) | (a << 24);
+}
+uint dbyte(uint i) { return (data[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu; }
+
+void main()
+{
+#if defined(ABLATE) && ABLATE == 13
+    return;   // research: no memory operations either (j4297)
+#endif
+    uint i = gl_GlobalInvocationID.x;
+    uint op = P[0];
+    g_collapse = true;   // memory operations write all samples alike
+    if (op == 0u) {            // host -> local upload: P1 dpsm P2 dbp P3 dbw P4 rrw P5 dsax P6 dsay P7 first pixel P8 count P9 bytes/pixel (0 = 4 bit)
+        if (i >= P[8]) return;
+        uint psm = P[1], val, pix;
+        if (P[9] == 0u) {      // 4 bit: thread i = pixel i of this chunk, byte i/2
+            pix = P[7] + i; val = (dbyte(i >> 1) >> ((i & 1u) * 4u)) & 0xFu;
+        } else {
+            pix = P[7] + i; uint o = i * P[9];
+            if (P[9] == 4u) val = dbyte(o) | (dbyte(o + 1u) << 8) | (dbyte(o + 2u) << 16) | (dbyte(o + 3u) << 24);
+            else if (P[9] == 3u) val = dbyte(o) | (dbyte(o + 1u) << 8) | (dbyte(o + 2u) << 16);
+            else if (P[9] == 2u) val = dbyte(o) | (dbyte(o + 1u) << 8);
+            else val = dbyte(o);
+        }
+        gsWrite(psm, P[2], P[3], P[5] + pix % P[4], P[6] + pix / P[4], val);
+    } else if (op == 1u || op == 2u) {   // local -> local: P1 spsm P2 sbp P3 sbw P4 dpsm P5 dbp P6 dbw P7 rrw P8 rrh P9 ssax P10 ssay P11 dsax P12 dsay P13 dir
+        uint rrw = P[7], total = P[7] * P[8];
+        if (i >= total) return;
+        uint x = i % rrw, y = i / rrw;
+        if ((P[13] & 2u) != 0u) x = rrw - x - 1u;
+        if ((P[13] & 1u) != 0u) y = P[8] - y - 1u;
+        if (op == 1u) tmp[i] = gsRead(P[1], P[2], P[3], x + P[9], y + P[10]);
+        else gsWrite(P[4], P[5], P[6], x + P[11], y + P[12], tmp[i]);
+    } else if (op == 3u) {     // clear: P1 psm P2 fbpBlock P3 fbw P4 x0 P5 y0 P6 w P7 h P8 value P9 fbmsk
+        if (i >= P[6] * P[7]) return;
+        uint x = P[4] + i % P[6], y = P[5] + i / P[6], v = P[8];
+        bool sixteen = P[1] == PSM_CT16 || P[1] == PSM_CT16S;
+        uint m = sixteen ? (P[9] & 0xFFFFu) : P[9];
+        if (m != 0u) v = (v & ~m) | (gsRead(P[1], P[2], P[3], x, y) & m);
+        gsWrite(P[1], P[2], P[3], x, y, v);
+    } else if (op == 4u) {     // CLUT load: P1 entryCount P2 firstEntry P3 csm P4 cpsm P5 cbp P6 cbw P7 cou P8 cov P9 destBase P10 suffixMode P11 sixteen
+        uint entry = P[2] + i;
+        if (entry >= P[1]) return;
+        uint sx, sy, sw = 1u;
+        if (P[3] == 0u) {
+            uint si = (entry & ~0x18u) | ((entry & 0x08u) << 1) | ((entry & 0x10u) >> 1);
+            sx = si & 0xFu; sy = si >> 4;
+        } else { sw = P[6] != 0u ? P[6] : 1u; sx = (P[7] << 4) + entry; sy = P[8]; }
+        uint raw = gsRead(P[4], P[5], sw, sx, sy);
+        uint dst = ((P[10] != 0u) ? entry : P[9] + entry) & ((P[11] != 0u) ? 0x1FFu : 0xFFu);
+        dst += P[15] * 512u;
+        if (P[11] != 0u) clut[dst] = raw & 0xFFFFu;
+        else { clut[dst] = raw & 0xFFFFu; clut[dst + 256u] = raw >> 16; }
+    } else if (op == 5u) {     // single pixel writes in order (one thread): data = n x (psm, base, bw, x, y, value)
+        if (i != 0u) return;
+        for (uint k = 0u; k < P[1]; ++k)
+            gsWrite(data[k * 6u], data[k * 6u + 1u], data[k * 6u + 2u], data[k * 6u + 3u], data[k * 6u + 4u], data[k * 6u + 5u]);
+    } else if (op == 7u) {     // display read-out (CopyFrameToHostRgba, local memory layout, alpha 255): P1 psm P2 fbp block P3 fbw P4 ox P5 oy P6 w P7 h
+        if (i >= P[6] * P[7]) return;
+        uint x = i % P[6], y = i / P[6], psm = P[1];
+        uvec3 sum = uvec3(0u);
+        for (uint k = 0u; k < SSK; ++k) {   // anti-aliasing: the samples of the pixel averaged (planes not filled read sample 0)
+            g_plane = k; uint c;
+            if (psm == PSM_CT16 || psm == PSM_CT16S) {
+                uint v = gsRead(psm, P[2], P[3], P[4] + x, P[5] + y);
+                uint r = v & 31u, g = (v >> 5) & 31u, b = (v >> 10) & 31u;
+                c = ((r << 3) | (r >> 2)) | (((g << 3) | (g >> 2)) << 8) | (((b << 3) | (b >> 2)) << 16);
+            } else c = gsRead(psm, P[2], P[3], P[4] + x, P[5] + y);
+            sum += uvec3(c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu);
+        }
+        g_plane = 0u;
+        sum = (sum + uvec3(SSK / 2u)) / SSK;
+        tmp[i] = sum.r | (sum.g << 8) | (sum.b << 16) | 0xFF000000u;
+    } else if (op == 11u) {    // decode a static texture to RGBA (what samplePoint gives at sample 0):
+        // P1 psm P2 tbp P3 tbw P4 w P5 h P6 cpsm P7 csm P8 csa P9 clut slot P10 texa P11 destination word
+        if (i >= P[4] * P[5]) return;
+        const uint x = i % P[4], y = i / P[4], psm = P[1], texa = P[10];
+        const uint o = gsRead(psm, P[2], P[3], x, y);
+        uint t;
+        if (psm == PSM_T8 || psm == PSM_T8H || psm == PSM_T4 || psm == PSM_T4HL || psm == PSM_T4HH)
+        {
+            const uint cpsm = P[6], csm = P[7], csa = P[8];
+            const bool sixteen = cpsm == PSM_CT16 || cpsm == PSM_CT16S;
+            const uint clutBase = (csa & (sixteen ? 0x1Fu : 0x0Fu)) << 4;
+            const bool four = psm == PSM_T4 || psm == PSM_T4HL || psm == PSM_T4HH, eight = psm == PSM_T8 || psm == PSM_T8H;
+            const uint si = four ? (o & 0xFu) : (o & 0xFFu);
+            uint ci = (clutBase + si) & (sixteen ? 0x1FFu : 0xFFu);
+            if (!sixteen && csm == 0u && eight) ci = min((si & 0xF0u) + clutBase, 240u) + (si & 0xFu);
+            ci += P[9] * 512u;
+            if (cpsm == PSM_CT32) t = clut[ci] | (clut[ci + 256u] << 16);
+            else if (cpsm == PSM_CT24) t = (clut[ci] | (clut[ci + 256u] << 16)) & 0xFFFFFFu;
+            else if (sixteen) t = rgba5551To8888(clut[ci]);
+            else t = 0xFFFF00FFu;
+            if (cpsm != PSM_CT32 && t != 0xFFFF00FFu) t = texaOp(cpsm, t, texa);
+        }
+        else if (psm == PSM_CT16 || psm == PSM_CT16S || psm == PSM_Z16 || psm == PSM_Z16S) t = texaOp(psm, rgba5551To8888(o), texa);
+        else if (psm == PSM_CT32 || psm == PSM_Z32 || psm == PSM_CT24 || psm == PSM_Z24) t = texaOp(psm, o, texa);
+        else t = 0xFFFF00FFu;
+        decTex[P[11] + i] = t;
+    } else if (op == 12u) {    // 13 Dec: texture quality "high/ultra" - a decoded texture (op 11) scaled up by F (2 or 4) for the
+        // display samples. Catmull-Rom over the 4x4 neighbours, clamped to the range of the 2x2 nearest texels: sharp
+        // edges without the bright/dark seams a plain sharpening filter leaves. Repeat wrap at the borders (most world
+        // textures tile). P1 source word, P2 W, P3 H, P4 F, P5 destination word
+        const uint W = P[2], H = P[3], F = max(P[4], 1u), OW = W * F, OH = H * F;
+        if (i >= OW * OH) return;
+        const uint X = i % OW, Y = i / OW;
+        const float fx = (float(X) + 0.5) / float(F) - 0.5, fy = (float(Y) + 0.5) / float(F) - 0.5;
+        const int x0 = int(floor(fx)), y0 = int(floor(fy));
+        const float tx = fx - float(x0), ty = fy - float(y0);
+        const vec4 wx = vec4(((-tx + 2.0) * tx - 1.0) * tx, (3.0 * tx - 5.0) * tx * tx + 2.0, ((-3.0 * tx + 4.0) * tx + 1.0) * tx, (tx - 1.0) * tx * tx) * 0.5;
+        const vec4 wy = vec4(((-ty + 2.0) * ty - 1.0) * ty, (3.0 * ty - 5.0) * ty * ty + 2.0, ((-3.0 * ty + 4.0) * ty + 1.0) * ty, (ty - 1.0) * ty * ty) * 0.5;
+        vec4 acc = vec4(0.0), lo = vec4(255.0), hi = vec4(0.0);
+        for (int j = 0; j < 4; ++j)
+        {
+            const uint yy = uint(((y0 - 1 + j) % int(H) + int(H)) % int(H));
+            for (int k = 0; k < 4; ++k)
+            {
+                const uint xx = uint(((x0 - 1 + k) % int(W) + int(W)) % int(W));
+                const uint t = decTex[P[1] + yy * W + xx];
+                const vec4 c = vec4((uvec4(t) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+                acc += c * (wx[k] * wy[j]);
+                if ((j == 1 || j == 2) && (k == 1 || k == 2)) { lo = min(lo, c); hi = max(hi, c); }
+            }
+        }
+        const uvec4 o = uvec4(clamp(acc, lo, hi) + 0.5);
+        decTex[P[5] + i] = o.x | (o.y << 8) | (o.z << 16) | (o.w << 24);
+    } else if (op == 13u) {    // 13 Dec: one mipmap level of a decoded texture copy (2x2 average of the level above)
+        // P1 source word, P2 source w, P3 source h, P4 destination word, P5 w, P6 h
+        if (i >= P[5] * P[6]) return;
+        const uint x = i % P[5], y = i / P[5], sw = P[2], sh = P[3];
+        const uint xa = min(2u * x, sw - 1u), xb = min(2u * x + 1u, sw - 1u), ya = min(2u * y, sh - 1u), yb = min(2u * y + 1u, sh - 1u);
+        vec4 c = vec4(0.0);
+        c += vec4((uvec4(decTex[P[1] + ya * sw + xa]) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+        c += vec4((uvec4(decTex[P[1] + ya * sw + xb]) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+        c += vec4((uvec4(decTex[P[1] + yb * sw + xa]) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+        c += vec4((uvec4(decTex[P[1] + yb * sw + xb]) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+        const uvec4 o = uvec4(c * 0.25 + 0.5);
+        decTex[P[4] + i] = o.x | (o.y << 8) | (o.z << 16) | (o.w << 24);
+    } else if (op == 10u) {    // hi-res display read-out (TS2_GS_SCALE=N, P8 = N): like op 7, picture Nw x Nh from the NxN sub-pixels
+        const uint N = max(P[8], 1u);
+        if (SSK < N * N + 1u || i >= N * N * P[6] * P[7]) return;
+        uint W = N * P[6], X = i % W, Y = i / W, x = X / N, y = Y / N, psm = P[1];
+        g_plane = 1u + (X % N) + N * (Y % N); uint c;
+        if (psm == PSM_CT16 || psm == PSM_CT16S) {
+            uint v = gsRead(psm, P[2], P[3], P[4] + x, P[5] + y);
+            uint r = v & 31u, g = (v >> 5) & 31u, b = (v >> 10) & 31u;
+            c = ((r << 3) | (r >> 2)) | (((g << 3) | (g >> 2)) << 8) | (((b << 3) | (b >> 2)) << 16);
+        } else c = gsRead(psm, P[2], P[3], P[4] + x, P[5] + y);
+        g_plane = 0u;
+        tmp[i] = (c & 0xFFFFFFu) | 0xFF000000u;
+    } else if (op == 9u) {     // local -> host (PerformLocalToHostTransfer), one output word per thread:
+        // P1 spsm P2 sbp P3 sbw P4 ssax P5 ssay P6 rrw P7 total pixels P8 bits per pixel (32, 16 or 8)
+        uint per = 32u / P[8], first = i * per;
+        if (first >= P[7]) return;
+        uint w = 0u;
+        for (uint k = 0u; k < per && first + k < P[7]; ++k) {
+            uint px = first + k, x = px % P[6], y = px / P[6];
+            uint v = gsRead(P[1], P[2], P[3], x + P[4], y + P[5]);
+            w |= P[8] == 32u ? v : P[8] == 16u ? (v & 0xFFFFu) << (16u * k) : (v & 0xFFu) << (8u * k);
+        }
+        tmp[i] = w;
+    } else if (op == 14u) {    // 13 Dec: the shown picture to its display width (TS2 draws 512 wide, shown 640 wide), Lanczos 2
+        // horizontally (sharp, no second soft stretch in the bridge): P1 source width, P2 height, P3 target width. tmp -> outPic
+        const uint W = P[1], H = P[2], W2 = P[3];
+        if (i >= W2 * H) return;
+        const uint x = i % W2, y = i / W2;
+        const float sx = (float(x) + 0.5) * float(W) / float(W2) - 0.5;
+        const int x0 = int(floor(sx)) - 1;
+        vec4 acc = vec4(0.0); float ws = 0.0;
+        for (int k = 0; k < 4; ++k)
+        {
+            const int xs = x0 + k; const float d = abs(sx - float(xs));
+            const float wgt = d < 1.0e-5 ? 1.0 : (d >= 2.0 ? 0.0 : 2.0 * sin(3.14159265 * d) * sin(1.57079633 * d) / (9.8696044 * d * d));
+            const uint c = tmp[y * W + uint(clamp(xs, 0, int(W) - 1))];
+            acc += wgt * vec4((uvec4(c) >> uvec4(0, 8, 16, 24)) & 0xFFu); ws += wgt;
+        }
+        const uvec4 o = uvec4(clamp(acc / ws + 0.5, 0.0, 255.0));
+        outPic[i] = o.x | (o.y << 8) | (o.z << 16) | (o.w << 24);
+    } else if (op == 17u) {    // 15 Dec: the shown picture to exactly the window rectangle (user: soft double picture, crooked
+        // sizes): one Lanczos 2 pass in both directions, the kernel widened by the scale when shrinking (no aliasing), so the
+        // bridge copies 1:1. P1 source width, P2 source height, P3 target width, P4 target height. tmp -> outPic
+        const uint W = P[1], H = P[2], W2 = P[3], H2 = P[4];
+        // 15 Dec 2026 (window photo run: 58 -> 53 fps at 4128x1700): the 2D kernel read ~20 texels per pixel. Two passes
+        // (P5 = 1: horizontal tmp -> outPic at W2 x H, P5 = 2: vertical outPic -> tmp at W2 x H2), 4-5 texels each, same result
+        // (the Lanczos kernel is separable). P5 = 0 = the old single pass.
+        if (P[5] == 1u || P[5] == 2u)
+        {
+            const bool hz = P[5] == 1u;
+            const uint OW = W2, OH = hz ? H : H2;
+            if (i >= OW * OH) return;
+            const uint x = i % OW, y = i / OW;
+            const float f = hz ? float(W) / float(W2) : float(H) / float(H2), k = max(f, 1.0);
+            const float sp = (float(hz ? x : y) + 0.5) * f - 0.5;
+            const int r = int(ceil(2.0 * k)), c0 = int(floor(sp)), lim = int(hz ? W : H) - 1;
+            vec4 acc = vec4(0.0); float ws = 0.0;
+            for (int d = -r + 1; d <= r; ++d)
+            {
+                const int q = c0 + d; const float t = abs(sp - float(q)) / k;
+                const float wgt = t < 1.0e-5 ? 1.0 : (t >= 2.0 ? 0.0 : 2.0 * sin(3.14159265 * t) * sin(1.57079633 * t) / (9.8696044 * t * t));
+                if (wgt == 0.0) continue;
+                const uint qc = uint(clamp(q, 0, lim));
+                const uint c = hz ? tmp[y * W + qc] : outPic[qc * W2 + x];
+                acc += wgt * vec4((uvec4(c) >> uvec4(0, 8, 16, 24)) & 0xFFu); ws += wgt;
+            }
+            const uvec4 o = uvec4(clamp(acc / max(ws, 1.0e-6) + 0.5, 0.0, 255.0));
+            const uint res = o.x | (o.y << 8) | (o.z << 16) | (o.w << 24);
+            if (hz) outPic[i] = res; else tmp[i] = res;
+            return;
+        }
+        if (i >= W2 * H2) return;
+        const uint x = i % W2, y = i / W2;
+        const float fx = float(W) / float(W2), fy = float(H) / float(H2);
+        const float kx = max(fx, 1.0), ky = max(fy, 1.0);
+        const float sx = (float(x) + 0.5) * fx - 0.5, sy = (float(y) + 0.5) * fy - 0.5;
+        const int rx = int(ceil(2.0 * kx)), ry = int(ceil(2.0 * ky));
+        const int cx = int(floor(sx)), cy = int(floor(sy));
+        vec4 acc = vec4(0.0); float ws = 0.0;
+        for (int dy = -ry + 1; dy <= ry; ++dy)
+        {
+            const int ys = cy + dy; const float ty = abs(sy - float(ys)) / ky;
+            const float wy = ty < 1.0e-5 ? 1.0 : (ty >= 2.0 ? 0.0 : 2.0 * sin(3.14159265 * ty) * sin(1.57079633 * ty) / (9.8696044 * ty * ty));
+            if (wy == 0.0) continue;
+            const uint row = uint(clamp(ys, 0, int(H) - 1)) * W;
+            for (int dx = -rx + 1; dx <= rx; ++dx)
+            {
+                const int xs = cx + dx; const float tx = abs(sx - float(xs)) / kx;
+                const float wx = tx < 1.0e-5 ? 1.0 : (tx >= 2.0 ? 0.0 : 2.0 * sin(3.14159265 * tx) * sin(1.57079633 * tx) / (9.8696044 * tx * tx));
+                if (wx == 0.0) continue;
+                const uint c = tmp[row + uint(clamp(xs, 0, int(W) - 1))];
+                acc += wx * wy * vec4((uvec4(c) >> uvec4(0, 8, 16, 24)) & 0xFFu); ws += wx * wy;
+            }
+        }
+        const uvec4 o = uvec4(clamp(acc / max(ws, 1.0e-6) + 0.5, 0.0, 255.0));
+        outPic[i] = o.x | (o.y << 8) | (o.z << 16) | (o.w << 24);
+    } else if (op == 15u) {    // 15 Dec 2026 (user: "a weird film / filter on it, the picture looks doubled"): the old clarity pass
+        // (5x5 unsharp mask with 2-pixel steps + S-curve + saturation) drew light and dark rims beside every edge and lifted the
+        // texture noise. Now AMD FidelityFX CAS (contrast adaptive sharpening): 3x3 cross, the weight shrinks where the local
+        // contrast is already high, so no halos; no colour/contrast curve. P1 width, P2 height, P3 strength 0..100, P4 direction.
+        const uint W = P[1], H = P[2]; if (i >= W * H) return;
+        const bool d1 = P[4] != 0u;
+        const int x = int(i % W), y = int(i / W);
+        const uint c0 = d1 ? tmp[i] : outPic[i];
+        #define CASPX(xx, yy) (vec3((uvec3(d1 ? tmp[uint(clamp(yy, 0, int(H) - 1)) * W + uint(clamp(xx, 0, int(W) - 1))] : outPic[uint(clamp(yy, 0, int(H) - 1)) * W + uint(clamp(xx, 0, int(W) - 1))]) >> uvec3(0, 8, 16)) & 0xFFu) / 255.0)
+        // 15 Dec 2026 evening (window photos: PCSX2's CAS 25 lifts fir detail by 20 %, this pass only by 7 %): FidelityFX CAS
+        // works on linear light (CasInput squares the colour, the result is rooted again), as PCSX2's does. In gamma space
+        // the local contrast ratio is smaller, so the adaptive weight stayed low, most of all in dark pictures.
+        vec3 e = vec3((uvec3(c0) >> uvec3(0, 8, 16)) & 0xFFu) / 255.0;
+        vec3 b = CASPX(x, y - 1), d = CASPX(x - 1, y), f = CASPX(x + 1, y), h = CASPX(x, y + 1);
+        vec3 a = CASPX(x - 1, y - 1), cc = CASPX(x + 1, y - 1), g = CASPX(x - 1, y + 1), ii = CASPX(x + 1, y + 1);
+        // (18:25 measured: in linear light the effect got smaller, 13.7 vs 14.3; PCSX2's window result matches the plain
+        // gamma-space formula applied to its raw picture, so no squaring)
+        #undef CASPX
+        vec3 mn = min(min(min(d, e), min(f, b)), h), mx = max(max(max(d, e), max(f, b)), h);
+        mn += min(mn, min(min(a, cc), min(g, ii))); mx += max(mx, max(max(a, cc), max(g, ii)));
+        const vec3 amp = sqrt(clamp(min(mn, 2.0 - mx) / max(mx, vec3(1.0e-4)), 0.0, 1.0));
+        const float peak = -1.0 / mix(8.0, 5.0, clamp(float(P[3]) / 100.0, 0.0, 1.0));
+        const vec3 w = amp * peak;
+        const vec3 c = clamp((b * w + d * w + f * w + h * w + e) / (1.0 + 4.0 * w), 0.0, 1.0);
+        const uvec3 o = uvec3(c * 255.0 + 0.5);
+        const uint r = o.x | (o.y << 8) | (o.z << 16) | (c0 & 0xFF000000u);
+        if (d1) outPic[i] = r; else tmp[i] = r;
+    } else if (op == 18u) {    // 15 Dec 2026 (user: "hard edges, nothing soft"): edge smoothing. The own renderer had no anti-
+        // aliasing at all (the old clarity pass only smeared). FXAA 3.11 quality style: luma edge detection, search along the
+        // edge up to 12 steps, blend across it by the distance to the edge end plus a sub-pixel term. Textures stay sharp
+        // (low-contrast areas are skipped). P1 width, P2 height, P3 strength 0..100 (sub-pixel), P4 direction (1 tmp -> outPic).
+        const uint W = P[1], H = P[2]; if (i >= W * H) return;
+        const bool d1 = P[4] != 0u;
+        const int x = int(i % W), y = int(i / W);
+        #define FXPX(xx, yy) (vec3((uvec3(d1 ? tmp[uint(clamp(yy, 0, int(H) - 1)) * W + uint(clamp(xx, 0, int(W) - 1))] : outPic[uint(clamp(yy, 0, int(H) - 1)) * W + uint(clamp(xx, 0, int(W) - 1))]) >> uvec3(0, 8, 16)) & 0xFFu) / 255.0)
+        #define FXL(v) dot(v, vec3(0.299, 0.587, 0.114))
+        const uint c0 = d1 ? tmp[i] : outPic[i];
+        const vec3 cM = vec3((uvec3(c0) >> uvec3(0, 8, 16)) & 0xFFu) / 255.0;
+        const float lM = FXL(cM), lN = FXL(FXPX(x, y - 1)), lS = FXL(FXPX(x, y + 1)), lW = FXL(FXPX(x - 1, y)), lE = FXL(FXPX(x + 1, y));
+        const float mx = max(max(max(lN, lS), max(lW, lE)), lM), mn = min(min(min(lN, lS), min(lW, lE)), lM), rng = mx - mn;
+        vec3 res = cM;
+        if (rng >= max(0.0312, mx * 0.125))
+        {
+            const float lNW = FXL(FXPX(x - 1, y - 1)), lNE = FXL(FXPX(x + 1, y - 1)), lSW = FXL(FXPX(x - 1, y + 1)), lSE = FXL(FXPX(x + 1, y + 1));
+            const float eH = abs(lNW + lNE - 2.0 * lN) + 2.0 * abs(lW + lE - 2.0 * lM) + abs(lSW + lSE - 2.0 * lS);
+            const float eV = abs(lNW + lSW - 2.0 * lW) + 2.0 * abs(lN + lS - 2.0 * lM) + abs(lNE + lSE - 2.0 * lE);
+            const bool hor = eV >= eH;   // FXAA: edgeHorz (from the vertical second derivatives) >= edgeVert -> walk horizontally
+            const float l1 = hor ? lN : lW, l2 = hor ? lS : lE;
+            const float g1 = abs(l1 - lM), g2 = abs(l2 - lM);
+            const bool neg = g1 >= g2;
+            const float grad = 0.25 * max(g1, g2);
+            const float lLocal = 0.5 * ((neg ? l1 : l2) + lM);
+            // walk along the edge on the line between this pixel and its steeper neighbour (half-pixel offset, bilinear)
+            const vec2 o = hor ? vec2(0.0, neg ? -0.5 : 0.5) : vec2(neg ? -0.5 : 0.5, 0.0);
+            const vec2 st = hor ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+            #define FXB(pp) mix(mix(FXL(FXPX(int(floor(pp.x)), int(floor(pp.y)))), FXL(FXPX(int(floor(pp.x)) + 1, int(floor(pp.y)))), fract(pp.x)), mix(FXL(FXPX(int(floor(pp.x)), int(floor(pp.y)) + 1)), FXL(FXPX(int(floor(pp.x)) + 1, int(floor(pp.y)) + 1)), fract(pp.x)), fract(pp.y))
+            const vec2 base = vec2(float(x), float(y)) + o;
+            float d1n = 0.0, d2n = 0.0, e1 = 0.0, e2 = 0.0; bool r1 = false, r2 = false;
+            const float stepsz[12] = float[12](1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
+            for (int k = 0; k < 12 && !(r1 && r2); ++k)
+            {
+                if (!r1) { d1n += stepsz[k]; const vec2 pp = base - st * d1n; e1 = FXB(pp) - lLocal; r1 = abs(e1) >= grad; }
+                if (!r2) { d2n += stepsz[k]; const vec2 pp = base + st * d2n; e2 = FXB(pp) - lLocal; r2 = abs(e2) >= grad; }
+            }
+            #undef FXB
+            const bool lessM = lM - lLocal < 0.0;
+            const bool near1 = d1n < d2n;
+            const float dist = min(d1n, d2n), span = d1n + d2n;
+            const bool ok = near1 ? ((e1 < 0.0) != lessM) : ((e2 < 0.0) != lessM);
+            const float edgeOff = ok ? 0.5 - dist / span : 0.0;
+            const float avg = (2.0 * (lN + lS + lW + lE) + lNW + lNE + lSW + lSE) / 12.0;
+            const float sub0 = clamp(abs(avg - lM) / rng, 0.0, 1.0);
+            const float sub1 = (-2.0 * sub0 + 3.0) * sub0 * sub0;
+            const float subOff = sub1 * sub1 * 0.75 * clamp(float(P[3]) / 100.0, 0.0, 1.0);
+            const float off = max(edgeOff, subOff);
+            // sample across the edge at the computed offset (bilinear between this pixel and the neighbour)
+            const vec3 cn = hor ? FXPX(x, y + (neg ? -1 : 1)) : FXPX(x + (neg ? -1 : 1), y);
+            res = mix(cM, cn, clamp(off, 0.0, 0.5));
+        }
+        #undef FXPX
+        #undef FXL
+        const uvec3 oo = uvec3(clamp(res, 0.0, 1.0) * 255.0 + 0.5);
+        const uint r = oo.x | (oo.y << 8) | (oo.z << 16) | (c0 & 0xFF000000u);
+        if (d1) outPic[i] = r; else tmp[i] = r;
+    } else if (op == 16u) {    // 13 Dec: colour grading with a 32x32x32 colour table (launcher "effects": clear / cinematic), the
+        // same tables vkBasalt used, now inside the renderer (vkBasalt only worked in Vulkan windows). Table in data[]:
+        // index b*1024 + g*32 + r, RGB8. P1 width, P2 height, P3 strength 0..100, P4 direction (0 outPic -> tmp, 1 tmp -> outPic)
+        const uint W = P[1], H = P[2]; if (i >= W * H) return;
+        const bool d1 = P[4] != 0u;
+        const uint c0 = d1 ? tmp[i] : outPic[i];
+        const vec3 c = vec3((uvec3(c0) >> uvec3(0, 8, 16)) & 0xFFu) / 255.0;
+        const vec3 f = c * 31.0; const uvec3 a = uvec3(min(floor(f), vec3(30.0))); const vec3 t = f - vec3(a);
+        vec3 g = vec3(0.0);
+        for (uint q = 0u; q < 8u; ++q)
+        {
+            const uvec3 o = uvec3(q & 1u, (q >> 1) & 1u, (q >> 2) & 1u);
+            const uvec3 e = a + o;
+            const vec3 w3 = mix(1.0 - t, t, vec3(o));
+            const uint v = data[e.z * 1024u + e.y * 32u + e.x];
+            g += (w3.x * w3.y * w3.z) * (vec3((uvec3(v) >> uvec3(0, 8, 16)) & 0xFFu) / 255.0);
+        }
+        const vec3 m = clamp(mix(c, g, float(P[3]) / 100.0), 0.0, 1.0);
+        const uvec3 o = uvec3(m * 255.0 + 0.5);
+        const uint r = o.x | (o.y << 8) | (o.z << 16) | (c0 & 0xFF000000u);
+        if (d1) outPic[i] = r; else tmp[i] = r;
+    } else if (op == 6u) {     // CLUT reset
+        if (i < 512u) clut[P[15] * 512u + i] = 0u;
+    }
+}

@@ -1,0 +1,151 @@
+<div align="center">
+
+# 💎 Crystal Engine
+
+**A GPU renderer for statically recompiled PS2 games.**<br>
+The graphics heart of [Crystal Cut](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck), the native PC port of TimeSplitters 2.
+
+[![License](https://img.shields.io/badge/license-GPL--3.0-green?style=for-the-badge)](LICENSE)
+[![OpenGL](https://img.shields.io/badge/OpenGL-4.5-5586a4?style=for-the-badge&logo=opengl&logoColor=white)](#requirements)
+[![Ships in](https://img.shields.io/badge/ships%20in-Crystal%20Cut%201.6-e05d44?style=for-the-badge)](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.0-beta1)
+[![Discord](https://img.shields.io/badge/Discord-join%20us-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/2pG9a8HNSh)
+
+[What it is](#what-it-is) · [Numbers](#numbers) · [How it works](#how-it-works) · [Inside the code](#inside-the-code) · [Roadmap](#roadmap) · [Credits](#credits)
+
+</div>
+
+> [!IMPORTANT]
+> **Crystal Engine is in production.** It draws every frame of [Crystal Cut 1.6 Beta](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.0-beta1) on Windows, Linux and the Steam Deck. This repository is its home from now on: the renderer, its shaders, the tools around it, and the plan to grow it into a complete toolkit for native PS2 ports.
+
+## What it is
+
+A PS2 game talks to its graphics chip, the **GS**, in its own language: primitives, 4 MB of swizzled video memory, palettes, blend formulas, depth formats and alpha tests that no modern API has. Static recompilation turns the game's CPU code into a native program, but someone still has to draw what it asks for.
+
+Most PS2 recomps borrow an emulator's GS for that. It works, but it's a black box built to handle every game at once, and it decides how your game looks.
+
+**Crystal Engine is a GS renderer made for recompiled games:**
+
+- **Exact where the game looks.** The GS memory layout, every texture format and palette, the blend formula `(A - B) * C + D`, alpha test with all fail modes, depth formats, dithering, region clamp and the game's own level-of-detail rule, all ported 1:1 and checked bit for bit against a CPU reference.
+- **Hardware where the GPU can do it.** Real render targets, the GPU's rasterizer, depth test and blending, real GPU textures with mip levels. Only what fixed-function hardware can't express runs in compute shaders.
+- **Real resolution, no upscaler.** At Nx every PS2 pixel is drawn N x N times, with the exact PS2 pixel kept next to the sub-pixels so that the game still reads back what it expects.
+- **Measured, not guessed.** GPU timer queries for every stage, counters for every upload and write-back, a frame recorder and a replay tool.
+- **Not tied to an emulator.** No emulator code in the renderer. PCSX2 stays what it should be: the reference we check against.
+
+<img src="docs/img/faces-old-vs-new.jpg" width="100%" alt="Faces up close: first own renderer and Crystal Engine's hardware path">
+
+## Numbers
+
+Measured in Crystal Cut on a Radeon RX 7900 XT, same level, same scripted 108 second route, only the renderer switched.
+
+| Resolution | GPU work, compute renderer > Crystal Engine | Saved | Lowest fps | Frames over 20 ms | Card power |
+|---|---|---|---|---|---|
+| 1x | 122 > 21 | **83 %** | 59.9 > 59.9 | 0 > 0 | 68 W > 68 W |
+| 2x | 1083 > 122 | **89 %** | 58.7 > 59.9 | 2 > 0 | 86 W > 71 W |
+| 3x | 1924 > 353 | **82 %** | 38.5 > 59.9 | 34 > 0 | 136 W > 80 W |
+| 4x | 2422 > 759 | **69 %** | 25.1 > 59.9 | 63 > 0 | 171 W > 100 W |
+| 6x | not possible before | | 53.7 | 11 | 209 W |
+
+<img src="docs/img/gpu-work.png" width="100%" alt="GPU work at 1x to 4x">
+
+**Keeping GPU and PS2 memory in step,** exact GPU time per frame (timer queries, 4 runs each): 4x **0.66 > 0.47 ms (-29 %)**, 6x **1.57 > 1.15 ms (-27 %)**, after shared depth buffers, sample-0 read-backs for the CPU and showing the picture straight from the render target.
+
+<img src="docs/img/sync-work.png" width="100%" alt="Sync work cut: depth uploads, full write-backs, planes per read-back">
+
+**Steam Deck, 1x:** +8 % fps and a third fewer dips against the compute renderer. Async picture hand-over: lowest fps **34 > 42**.
+
+**Against PCSX2's hardware renderer** we are honest: at 4x PCSX2 still needs less from the GPU (6.7 % load against our 51 %). It has more than ten years of tuning. That gap is our roadmap.
+
+<img src="docs/img/vs-pcsx2.png" width="100%" alt="GPU load, power and stutters at 4x: PCSX2, compute renderer, Crystal Engine">
+
+## How it works
+
+```mermaid
+flowchart LR
+    G["recompiled game<br/>(native code)"] -->|"GIF packets"| P["parser thread<br/>GS registers, primitives"]
+    P --> Q["pass builder<br/>state list, tile order,<br/>read/write ranges"]
+    Q -->|"hardware-able"| HW["hardware path<br/>render targets · rasterizer<br/>depth test · blending · GPU textures"]
+    Q -->|"odd primitive"| CS["compute path<br/>exact GS rasterizer"]
+    HW <-->|"hw_sync: upload / write back"| M["GS memory on the GPU<br/>4 MB + sub-pixel planes"]
+    CS <--> M
+    HW --> D["display<br/>straight from the target"]
+    M --> D
+    D --> F["post: Lanczos, CAS, FXAA,<br/>FSR 1, colour tables"]
+    F --> W["window / zero copy"]
+    M -->|"sample 0 only"| C["CPU read-backs<br/>for the game"]
+```
+
+1. **Parse.** GIF packets from the game become GS register writes and primitives on a parser thread. Textures are decoded once into a cache (`op 11`), with mip chains and optional 2x / 4x upscaled copies.
+2. **Build passes.** Primitives are grouped into passes with their state list, the memory ranges they read and write, and a tile order.
+3. **Classify.** Every primitive is checked: frame and depth format, blend mode (can fixed-function blending express it?), alpha test fail mode, frame mask (whole bytes only), self-reading. Passes that are all hardware-able go to the hardware path. Passes with up to 16 odd primitives are **split**: hardware draws up to the odd one, only that area is written back, the odd one runs on the compute path, its box is loaded back, hardware continues.
+4. **Draw.** Render targets are RGBA16F (colour / 255, GS alpha / 128 so 0x80 is exactly 1.0) plus a 32-bit depth buffer and an exact depth copy (`z * 2^-24` for Z24, exact in a float). Depth buffers are their own objects, shared by every colour target that uses them.
+5. **Stay in step.** `hw_sync.comp` uploads GS memory into a target when the game changed it and writes targets back only where the game reads: textures from the frame, CPU read-backs (sample 0 only), memory operations that touch them.
+6. **Show.** The shown picture is read straight from the render target (bit for bit what a write-back plus read would give), scaled once to the window with Lanczos, then CAS, FXAA, FSR 1 or colour tables if switched on.
+
+## Inside the code
+
+| Path | What it is |
+|---|---|
+| [`src/gs/ts2gs_core.h`](src/gs/ts2gs_core.h) | the renderer: GS memory on the GPU, pass builder, classification, hardware path, compute path, sync, display, post effects |
+| [`src/gs/gs_gpu_backend.h`](src/gs/gs_gpu_backend.h) | integration into a PS2Recomp runtime: GL thread, parser thread, fenced read-back rings, zero copy hand-over |
+| [`src/gs/ts2gs_vk.h`](src/gs/ts2gs_vk.h) | Vulkan back end of the compute path (SPIR-V built ahead of time) |
+| [`src/gs/ts2gs_repl*`](src/gs/) | texture replacement (texture packs) and texture dumping |
+| [`src/gs/ts2gs_interp.h`](src/gs/ts2gs_interp.h) · [`src/gs/gs_record_backend.h`](src/gs/gs_record_backend.h) | in-between frames, frame recording |
+| [`shaders/gs_common.glsl`](shaders/gs_common.glsl) | GS memory addressing (a 1:1 port of the PS2 page/block/column tables), formats, palettes |
+| [`shaders/gs_raster.comp`](shaders/gs_raster.comp) | the exact GS rasterizer (compute path) |
+| [`shaders/gs_hw_vert.glsl`](shaders/gs_hw_vert.glsl) · [`shaders/gs_hw_frag.glsl`](shaders/gs_hw_frag.glsl) | the hardware path: triangles, sprites, lines, points, GS texturing and fog |
+| [`shaders/hw_sync.comp`](shaders/hw_sync.comp) | render targets and GS memory in step, direct display read-out |
+| [`shaders/gs_ops.comp`](shaders/gs_ops.comp) | memory operations: transfers, clears, palettes, texture decode, display, Lanczos, FXAA, colour tables |
+| [`shaders/gs_fsr.comp`](shaders/gs_fsr.comp) | AMD FSR 1 (EASU + RCAS) |
+| [`tools/ts2gs_replay.cpp`](tools/ts2gs_replay.cpp) | replays recorded frames through the renderer and checks them against the CPU reference |
+
+Every knob is an environment switch (`TS2_GS_*`), so every change can be measured on and off in the same build. A few: `TS2_GS_HWRT` (hardware path), `TS2_GS_HWDIRECT` (sync and direct display), `TS2_GS_SCALE` (resolution), `TS2_GS_STATS=2` (GPU timers), `TS2_GS_SHOTDIR` / `TS2_GS_SHOTAT` (frame dumps).
+
+## Requirements
+
+- OpenGL 4.5 (any current AMD, NVIDIA or Intel driver, Mesa on Linux and the Steam Deck)
+- a PS2Recomp-based runtime that hands GIF packets to the renderer (see [Crystal Cut](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck) for a complete one)
+
+## Roadmap
+
+**Renderer**
+- [x] compute renderer, exact against a CPU reference
+- [x] hardware path: render targets, rasterizer, depth, blending, GPU textures, sprites, lines, points
+- [x] split passes for odd primitives
+- [x] shared depth buffers, sample-0 read-backs, direct display (sync time -27 to -29 %)
+- [ ] self-reading effects (radar, screen effects) on the hardware path through texture copies
+- [ ] Vulkan version of the hardware path
+- [ ] 6x locked at 60 on strong cards, then 8x
+- [ ] SMAA-style edge smoothing on the finished picture
+- [ ] standalone build with a small public API and the replay tool as its test bench
+
+**The bigger picture: a toolkit for native PS2 ports**
+
+The renderer is the first piece. Around Crystal Cut we built everything else a native port needs, and it's all going to land here, step by step:
+
+- [ ] the **setup pipeline** that turns a player's own disc into a native build with a bundled compiler, no installs
+- [ ] the **launcher** with updates, news, settings and controller support
+- [ ] the **test harness**: scripted input, same frame against PCSX2, a full check of every mode before every release
+- [ ] the **measuring tools**: GPU timers, per-thread CPU time, frame pacing, power
+- [ ] the **online layer**: lobbies, server browser, gateways anyone can host
+- [ ] **achievements** in the game, compatible with RecompLauncher
+
+Goal: the next PS2 port shouldn't start from zero.
+
+## Credits
+
+Crystal Engine is written by [Destinity13](https://github.com/Destinity13) for Crystal Cut. It builds on the work of others:
+
+- **[PS2Recomp](https://github.com/ran-j/PS2Recomp)** by ran-j and contributors: the recompiler and runtime Crystal Cut is a fork of. Crystal Engine plugs into its GS front end and started as a GPU port of its CPU GS back end.
+- **[PCSX2](https://pcsx2.net)**: the reference every frame is checked against, and the source of countless answers about how the GS really behaves.
+- **AMD FidelityFX**: FSR 1 and CAS.
+- The PS2 homebrew and reverse engineering community.
+
+If you use Crystal Engine in your project, please keep the credits and link back here.
+
+## License
+
+GPL-3.0, see [LICENSE](LICENSE). Crystal Engine is part of a GPL-3.0 fork of PS2Recomp. No game code, data or assets are included, and none are needed to read this code.
+
+## AI disclosure
+
+Built by a human maintainer together with Claude (Anthropic) working as a coding agent. The maintainer sets the direction, owns the hardware and play-testing and makes the decisions. The agent did most of the implementation, measurement and documentation. Every change is measured and checked against the reference before it lands.

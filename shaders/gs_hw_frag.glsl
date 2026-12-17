@@ -1,0 +1,73 @@
+// TS2 own renderer, hybrid path: fragment shader = the exact GS pixel pipeline of gs_raster.comp (same functions), evaluated
+// at the fragment's own position in PS2 pixels. Coverage and the depth compare come from the hardware.
+// Prepended at build: #version, SSK/HIRES defines, #define HW_FRAG, gs_common.glsl, gs_raster.comp.
+flat in uint v_p;
+layout(location = 0) out vec4 o_col;
+layout(location = 1) out float o_z;   // 17 Dec 2026: depth copy (R32F) for the sync with GS memory
+uniform float u_scale;    // N (real resolution factor)
+uniform uint u_atMode;    // 17 Dec: 0 alpha test as the GS (fail = keep nothing), 1 passing fragments only, 2 failing only
+uniform float u_zs;       // 2^-24 for 24-bit depth (exact in a float), 2^-32 for 32-bit
+void main()
+{
+    const uint p = v_p, s = pu(p, 1u);
+    const float px = gl_FragCoord.x / u_scale, py = gl_FragCoord.y / u_scale;
+    const int ix = int(floor(px)), iy = int(floor(py));
+    if (ix < int(S(s, 7u)) || ix > int(S(s, 8u)) || iy < int(S(s, 9u)) || iy > int(S(s, 10u))) discard;   // GS scissor
+    if (pu(p, 0u) >= 2u)
+    {   // 17 Dec 2026: point (flat) or line (kind 3: position along the major axis at this fragment, smooth at full resolution)
+        uvec4 c; uint z, fog;
+        if (pu(p, 0u) == 3u)
+        {
+            const vec2 a = vec2(float(int(pf(p, 6u))), float(int(pf(p, 7u)))) + 0.5, b = vec2(float(int(pf(p, 8u))), float(int(pf(p, 9u)))) + 0.5;
+            const vec2 d = b - a;
+            const float t = abs(d.x) >= abs(d.y) ? (abs(d.x) > 0.0 ? (px - a.x) / d.x : 0.0) : (py - a.y) / d.y;
+            lineColor(p, s, t, c, z, fog);
+        }
+        else { c = unpackC(pu(p, 20u)); z = pu(p, 44u); fog = pu(p, 23u) & 0xFFu; }
+        if ((S(s, 15u) & 4u) != 0u)
+        {
+            const uint fc = S(s, 17u), inv = 255u - fog; const uvec3 fcol = (uvec3(fc) >> uvec3(0, 8, 16)) & 0xFFu;
+            c.rgb = (((uvec3(fog) * c.rgb) >> 8) + ((uvec3(inv) * fcol) >> 8)) & 0xFFu;
+        }
+        { const bool ap = alphaPass(S(s, 11u), c.a); if (u_atMode == 1u ? !ap : u_atMode == 2u ? ap : (!ap && ((S(s, 11u) >> 12) & 3u) == 0u)) discard; }
+        gl_FragDepth = float(z) * u_zs;
+        o_z = gl_FragDepth;
+        o_col = vec4(vec3(c.rgb) / 255.0, float(c.a) / 128.0);
+        return;
+    }
+    if (pu(p, 0u) != 0u)
+    {   // 17 Dec 2026 (step 3): sprite, sampled at the fragment's own spot inside the PS2 pixel like the compute sub-pixels
+        g_plane = 1u;
+        uvec4 c; uint z, fog; spriteColorAt(p, s, ix, iy, vec2(px - float(ix), py - float(iy)), c, z, fog);
+        if ((S(s, 15u) & 4u) != 0u)
+        {
+            const uint fc = S(s, 17u), inv = 255u - fog; const uvec3 fcol = (uvec3(fc) >> uvec3(0, 8, 16)) & 0xFFu;
+            c.rgb = (((uvec3(fog) * c.rgb) >> 8) + ((uvec3(inv) * fcol) >> 8)) & 0xFFu;
+        }
+        { const bool ap = alphaPass(S(s, 11u), c.a); if (u_atMode == 1u ? !ap : u_atMode == 2u ? ap : (!ap && ((S(s, 11u) >> 12) & 3u) == 0u)) discard; }
+        gl_FragDepth = float(z) * u_zs;
+        o_z = gl_FragDepth;
+        o_col = vec4(vec3(c.rgb) / 255.0, float(c.a) / 128.0);
+        return;
+    }
+#if defined(HWABL) && HWABL == 1
+    gl_FragDepth = float(pu(p, 44u)) * u_zs; o_z = gl_FragDepth; o_col = vec4(0.5, 0.5, 0.5, 1.0); return;   // research: no shading at all
+#endif
+    float w0, w1, w2; baryAt(p, px, py, w0, w1, w2);
+    {   // footprint gradients for mipmaps/anisotropic: the weights' change over one PS2 pixel (constant per triangle)
+        const float wi = pf(p, 12u) * pf(p, 13u);
+        const float fx0 = pf(p, 6u), fy0 = pf(p, 7u), fx1 = pf(p, 8u), fy1 = pf(p, 9u), fx2 = pf(p, 10u), fy2 = pf(p, 11u);
+        g_g0 = vec2(fy1 - fy2, fx2 - fx1) * wi; g_g1 = vec2(fy2 - fy0, fx0 - fx2) * wi; g_g2 = -(g_g0 + g_g1);
+    }
+    g_plane = 1u;   // a display sample: the decoded/sharper texture copies, like the sub-pixels of the compute path
+    uvec4 c; uint fog; shadeTriangle(p, s, w0, w1, w2, c, fog);
+    if ((S(s, 15u) & 4u) != 0u)
+    {   // fog (writePixelL)
+        const uint fc = S(s, 17u), inv = 255u - fog; const uvec3 fcol = (uvec3(fc) >> uvec3(0, 8, 16)) & 0xFFu;
+        c.rgb = (((uvec3(fog) * c.rgb) >> 8) + ((uvec3(inv) * fcol) >> 8)) & 0xFFu;
+    }
+    { const bool ap = alphaPass(S(s, 11u), c.a); if (u_atMode == 1u ? !ap : u_atMode == 2u ? ap : (!ap && ((S(s, 11u) >> 12) & 3u) == 0u)) discard; }   // alpha test
+    gl_FragDepth = float(zAt(p, w0, w1, w2)) * u_zs;
+    o_z = gl_FragDepth;
+    o_col = vec4(vec3(c.rgb) / 255.0, float(c.a) / 128.0);   // GS alpha: 0x80 = 1.0 (blend factors use it unclamped on a float target)
+}

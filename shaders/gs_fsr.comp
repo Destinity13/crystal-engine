@@ -1,0 +1,114 @@
+// TS2 own renderer: AMD FidelityFX Super Resolution 1 (EASU upscaling + RCAS sharpening) on the display picture.
+// Port of the FSR 1 algorithm (ffx_fsr1.h, MIT licence, (c) Advanced Micro Devices) to a compute shader over
+// packed RGBA8 buffers: P[0] pass (0 = EASU, 1 = RCAS), P[1..2] input size, P[3..4] output size, P[5] sharpness
+// (float bits, 0 = sharpest). EASU reads binding 7 (display picture) and writes binding 13; RCAS reads 13, writes 14.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 7) readonly buffer Src { uint src[]; };
+layout(std430, binding = 13) buffer Mid { uint mid[]; };
+layout(std430, binding = 14) writeonly buffer Dst { uint dst[]; };
+#ifdef VULKAN
+layout(push_constant) uniform PushP { uint P[16]; };
+#else
+uniform uint P[16];
+#endif
+
+vec3 unpackRgb(uint c) { return vec3(c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu) / 255.0; }
+uint packRgb(vec3 c) { uvec3 u = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5); return u.r | (u.g << 8) | (u.b << 16) | 0xFF000000u; }
+vec3 srcAt(ivec2 p) { p = clamp(p, ivec2(0), ivec2(P[1], P[2]) - 1); return unpackRgb(src[uint(p.y) * P[1] + uint(p.x)]); }
+vec3 midAt(ivec2 p) { p = clamp(p, ivec2(0), ivec2(P[1], P[2]) - 1); return unpackRgb(mid[uint(p.y) * P[1] + uint(p.x)]); }
+float luma(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }
+
+// one bilinear quadrant of the direction / edge length analysis (FsrEasuSet)
+void easuSet(inout vec2 dir, inout float len, vec2 pp, int q, float lA, float lB, float lC, float lD, float lE)
+{
+    float w = q == 0 ? (1.0 - pp.x) * (1.0 - pp.y) : q == 1 ? pp.x * (1.0 - pp.y) : q == 2 ? (1.0 - pp.x) * pp.y : pp.x * pp.y;
+    float dc = lD - lC, cb = lC - lB;
+    float lenX = max(abs(dc), abs(cb)); lenX = lenX > 0.0 ? 1.0 / lenX : 0.0;
+    float dirX = lD - lB; dir.x += dirX * w;
+    lenX = clamp(abs(dirX) * lenX, 0.0, 1.0); lenX *= lenX; len += lenX * w;
+    float ec = lE - lC, ca = lC - lA;
+    float lenY = max(abs(ec), abs(ca)); lenY = lenY > 0.0 ? 1.0 / lenY : 0.0;
+    float dirY = lE - lA; dir.y += dirY * w;
+    lenY = clamp(abs(dirY) * lenY, 0.0, 1.0); lenY *= lenY; len += lenY * w;
+}
+// one filter tap (FsrEasuTap): approximated lanczos(2) along the rotated, stretched direction
+void easuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len2, float lob, float clp, vec3 c)
+{
+    vec2 v = vec2(off.x * dir.x + off.y * dir.y, off.x * (-dir.y) + off.y * dir.x) * len2;
+    float d2 = min(v.x * v.x + v.y * v.y, clp);
+    float wB = 2.0 / 5.0 * d2 - 1.0, wA = lob * d2 - 1.0;
+    wB *= wB; wA *= wA;
+    wB = 25.0 / 16.0 * wB - (25.0 / 16.0 - 1.0);
+    float w = wB * wA;
+    aC += c * w; aW += w;
+}
+
+void main()
+{
+    uvec2 o = gl_GlobalInvocationID.xy;
+    if (o.x >= P[3] || o.y >= P[4]) return;
+    if (P[0] == 0u)
+    {
+        vec2 pp = (vec2(o) + 0.5) * vec2(P[1], P[2]) / vec2(P[3], P[4]) - 0.5;
+        vec2 fp = floor(pp); pp -= fp;
+        ivec2 i0 = ivec2(fp);
+        vec3 b = srcAt(i0 + ivec2(0, -1)), c = srcAt(i0 + ivec2(1, -1));
+        vec3 e = srcAt(i0 + ivec2(-1, 0)), f = srcAt(i0), g = srcAt(i0 + ivec2(1, 0)), h = srcAt(i0 + ivec2(2, 0));
+        vec3 i = srcAt(i0 + ivec2(-1, 1)), j = srcAt(i0 + ivec2(0, 1)), k = srcAt(i0 + ivec2(1, 1)), l = srcAt(i0 + ivec2(2, 1));
+        vec3 n = srcAt(i0 + ivec2(0, 2)), oo = srcAt(i0 + ivec2(1, 2));
+        float bL = luma(b), cL = luma(c), eL = luma(e), fL = luma(f), gL = luma(g), hL = luma(h);
+        float iL = luma(i), jL = luma(j), kL = luma(k), lL = luma(l), nL = luma(n), oL = luma(oo);
+        vec2 dir = vec2(0.0); float len = 0.0;
+        easuSet(dir, len, pp, 0, bL, eL, fL, gL, jL);
+        easuSet(dir, len, pp, 1, cL, fL, gL, hL, kL);
+        easuSet(dir, len, pp, 2, fL, iL, jL, kL, nL);
+        easuSet(dir, len, pp, 3, gL, jL, kL, lL, oL);
+        vec2 dir2 = dir * dir;
+        float dirR = dir2.x + dir2.y;
+        bool zro = dirR < 1.0 / 32768.0;
+        dirR = zro ? 1.0 : inversesqrt(dirR);
+        dir.x = zro ? 1.0 : dir.x;
+        dir *= dirR;
+        len = len * 0.5; len *= len;
+        float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+        vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+        float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+        float clp = 1.0 / lob;
+        vec3 mn = min(min(f, g), min(j, k)), mx = max(max(f, g), max(j, k));
+        vec3 aC = vec3(0.0); float aW = 0.0;
+        easuTap(aC, aW, vec2(0.0, -1.0) - pp, dir, len2, lob, clp, b);
+        easuTap(aC, aW, vec2(1.0, -1.0) - pp, dir, len2, lob, clp, c);
+        easuTap(aC, aW, vec2(-1.0, 1.0) - pp, dir, len2, lob, clp, i);
+        easuTap(aC, aW, vec2(0.0, 1.0) - pp, dir, len2, lob, clp, j);
+        easuTap(aC, aW, vec2(0.0, 0.0) - pp, dir, len2, lob, clp, f);
+        easuTap(aC, aW, vec2(-1.0, 0.0) - pp, dir, len2, lob, clp, e);
+        easuTap(aC, aW, vec2(1.0, 1.0) - pp, dir, len2, lob, clp, k);
+        easuTap(aC, aW, vec2(2.0, 1.0) - pp, dir, len2, lob, clp, l);
+        easuTap(aC, aW, vec2(2.0, 0.0) - pp, dir, len2, lob, clp, h);
+        easuTap(aC, aW, vec2(1.0, 0.0) - pp, dir, len2, lob, clp, g);
+        easuTap(aC, aW, vec2(1.0, 2.0) - pp, dir, len2, lob, clp, oo);
+        easuTap(aC, aW, vec2(0.0, 2.0) - pp, dir, len2, lob, clp, n);
+        vec3 pix = min(mx, max(mn, aC / aW));
+        mid[o.y * P[3] + o.x] = packRgb(pix);
+    }
+    else
+    {   // RCAS on the upscaled picture (input size = output size here)
+        ivec2 p = ivec2(o);
+        ivec2 sz = ivec2(P[3], P[4]);
+        vec3 b = unpackRgb(mid[uint(clamp(p.y - 1, 0, sz.y - 1)) * P[3] + uint(p.x)]);
+        vec3 d = unpackRgb(mid[uint(p.y) * P[3] + uint(clamp(p.x - 1, 0, sz.x - 1))]);
+        vec3 e = unpackRgb(mid[uint(p.y) * P[3] + uint(p.x)]);
+        vec3 f = unpackRgb(mid[uint(p.y) * P[3] + uint(clamp(p.x + 1, 0, sz.x - 1))]);
+        vec3 h = unpackRgb(mid[uint(clamp(p.y + 1, 0, sz.y - 1)) * P[3] + uint(p.x)]);
+        vec3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
+        const vec2 peakC = vec2(1.0, -4.0);
+        vec3 hitMin = min(mn4, e) / (4.0 * mx4 + 1e-5);
+        vec3 hitMax = (peakC.x - max(mx4, e)) / (4.0 * mn4 + peakC.y);
+        vec3 lobeRGB = max(-hitMin, hitMax);
+        float sharp = exp2(-uintBitsToFloat(P[5]));
+        float lobe = max(-(0.25 - 1.0 / 16.0), min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharp;
+        float rcpL = 1.0 / (4.0 * lobe + 1.0);
+        vec3 pix = (lobe * (b + d + h + f) + e) * rcpL;
+        dst[o.y * P[3] + o.x] = packRgb(pix);
+    }
+}

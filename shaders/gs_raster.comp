@@ -1,0 +1,1125 @@
+// TS2 own renderer: tile rasterizer. One workgroup = one 16x16 pixel tile, one thread = one pixel, which walks the
+// tile's primitive list in submission order, so per-pixel ordering is exactly the GS order. Per-pixel math is a port of
+// GSCpuBackend (DrawTriangle / DrawSprite / WritePixel / SampleTexture / LookupCLUT / combineTexture).
+#ifndef HW_FRAG
+layout(local_size_x = 16, local_size_y = 16) in;
+#endif
+
+layout(std430, binding = 2) RST readonly buffer Prims { uint prim[]; };     // 48 uints per primitive
+layout(std430, binding = 3) RST readonly buffer States { uint st[]; };      // 32 uints per draw state
+layout(std430, binding = 4) RST readonly buffer Tiles { uvec4 tiles[]; };   // x, y, list offset, count
+layout(std430, binding = 5) RST readonly buffer Lists { uint plist[]; };
+layout(std430, binding = 15) RST readonly buffer ReplPool { uint replPix[]; };
+layout(std430, binding = 16) RST readonly buffer DecTex { uint decTex[]; };     // decoded static textures (gs_ops op 11), display samples   // texture replacements (packs, HD text), RGBA8
+
+#define PS 48u
+#define SS 48u
+//#define TS2_ZEXAKT 1   // 15 Dec experiment: exact depth per sub-pixel (see drawTriangle)
+float pf(uint p, uint i) { return uintBitsToFloat(prim[p * PS + i]); }
+int pi(uint p, uint i) { return int(prim[p * PS + i]); }
+uint pu(uint p, uint i) { return prim[p * PS + i]; }
+double pd(uint p, uint i) { return packDouble2x32(uvec2(prim[p * PS + i], prim[p * PS + i + 1u])); }
+uint S(uint s, uint i) { return st[s * SS + i]; }
+
+uint applyTexa(uint s, uint psm, uint texel)
+{
+    if (psm == PSM_CT32) return texel;
+    uint texa = S(s, 28u);
+    uint ta0 = texa & 0xFFu, aem = (texa >> 8) & 1u, ta1 = (texa >> 16) & 0xFFu;
+    bool rgbZero = (texel & 0xFFFFFFu) == 0u;
+    uint a = texel >> 24;
+    if (psm == PSM_CT24) a = (aem != 0u && rgbZero) ? 0u : ta0;
+    else if (psm == PSM_CT16 || psm == PSM_CT16S) a = ((a & 0x80u) != 0u) ? ta1 : ((aem != 0u && rgbZero) ? 0u : ta0);
+    return (texel & 0xFFFFFFu) | (a << 24);
+}
+
+uint lookupClut(uint s, uint index, uint cpsm, uint csm, uint csa, uint srcPsm)
+{
+    bool sixteen = cpsm == PSM_CT16 || cpsm == PSM_CT16S;
+    uint clutBase = (csa & (sixteen ? 0x1Fu : 0x0Fu)) << 4;
+    bool four = srcPsm == PSM_T4 || srcPsm == PSM_T4HL || srcPsm == PSM_T4HH;
+    bool eight = srcPsm == PSM_T8 || srcPsm == PSM_T8H;
+    uint si = four ? (index & 0xFu) : index;
+    uint ci = (clutBase + si) & (sixteen ? 0x1FFu : 0xFFu);
+    if (!sixteen && csm == 0u && eight) ci = min((si & 0xF0u) + clutBase, 240u) + (si & 0xFu);
+    ci += S(s, 32u) * 512u;   // CLUT slot this primitive was queued with
+    if (cpsm == PSM_CT32) return applyTexa(s, cpsm, clut[ci] | (clut[ci + 256u] << 16));
+    if (cpsm == PSM_CT24) return applyTexa(s, cpsm, (clut[ci] | (clut[ci + 256u] << 16)) & 0xFFFFFFu);
+    if (sixteen) return applyTexa(s, cpsm, rgba5551To8888(clut[ci]));
+    return 0xFFFF00FFu;
+}
+
+int wrapCoord(int c, int size, uint mode, uint rmin, uint rmax)
+{
+    if (mode == 0u) return int(uint(c) & uint(size - 1));
+    if (mode == 1u) return clamp(c, 0, size - 1);
+    if (mode == 2u) return min(max(c, int(rmin)), int(rmax));
+    return int((uint(c) & rmin) | rmax);
+}
+
+uint samplePoint(uint s, int u, int v)
+{
+    uint clo = S(s, 26u), chi = S(s, 27u);
+    uint wu = clo & 3u, wv = (clo >> 2) & 3u;
+    uint minU = (clo >> 4) & 0x3FFu, maxU = (clo >> 14) & 0x3FFu, minV = (clo >> 24) | ((chi & 0x3u) << 8), maxV = (chi >> 2) & 0x3FFu;
+    int texW = int(S(s, 29u)), texH = int(S(s, 30u));
+    u = wrapCoord(u, texW, wu, minU, maxU);
+    v = wrapCoord(v, texH, wv, minV, maxV);
+    uint psm = S(s, 20u);
+    uint o = gsReadEx((S(s, 31u) & 2u) != 0u, psm, S(s, 18u), S(s, 19u), uint(u), uint(v));
+    if (psm == PSM_CT32 || psm == PSM_Z32 || psm == PSM_CT24 || psm == PSM_Z24) return applyTexa(s, psm, o);
+    if (psm == PSM_CT16 || psm == PSM_CT16S || psm == PSM_Z16 || psm == PSM_Z16S) return applyTexa(s, psm, rgba5551To8888(o));
+    if (psm == PSM_T8 || psm == PSM_T8H || psm == PSM_T4 || psm == PSM_T4HL || psm == PSM_T4HH)
+        return lookupClut(s, o & 0xFFu, S(s, 23u), S(s, 24u), S(s, 25u), psm);
+    return 0xFFFF00FFu;
+}
+
+float fabsQ(float q) { return abs(q) > 1.0e-8 ? q : 1.0; }
+// GLSL float division is not correctly rounded on all GPUs (AMD: reciprocal + multiply); the CPU code divides in IEEE
+// single precision
+// (double division in Mesa is not exact either, j3885), so: Newton step with exact fma residuals (Markstein), which
+// gives the correctly rounded quotient for normal numbers.
+float fdiv(float a, float b)
+{
+#if defined(ABLATE) && ABLATE == 8
+    return a / b;   // research: plain division (cost of the exact quotient)
+#endif
+    precise float y = 1.0 / b;
+    precise float e = fma(-b, y, 1.0); y = fma(e, y, y);       // refine reciprocal
+    precise float q = a * y;
+    precise float r = fma(-q, b, a); q = fma(r, y, q);         // correct quotient
+    return q;
+}
+
+// a replacement picture (state words 33..35: pool offset + 1, width, height) sampled at the same place in the
+// texture, at its own resolution; wrap and clamp as the game set them, filtering as the game's texture
+bool texLinear(uint s);
+int replWrap(int c, int size, uint mode) { return (mode == 1u || mode == 2u) ? clamp(c, 0, size - 1) : ((c % size) + size) % size; }
+uint replAt(uint base, int W, int H, int x, int y, uint wu, uint wv) { return replPix[base + uint(replWrap(y, H, wv)) * uint(W) + uint(replWrap(x, W, wu))]; }
+uint sampleRepl(uint s, uint base, float texUf, float texVf)
+{
+    const int W = int(S(s, 34u)), H = int(S(s, 35u));
+    const float tw = float(S(s, 29u)), th = float(S(s, 30u));
+    const uint clo = S(s, 26u), chi = S(s, 27u), wu = clo & 3u, wv = (clo >> 2) & 3u;
+    float x = texUf * (float(W) / tw), y = texVf * (float(H) / th);
+    if (wu == 2u) { const float minU = float((clo >> 4) & 0x3FFu), maxU = float((clo >> 14) & 0x3FFu); x = clamp(x, minU * float(W) / tw, (maxU + 1.0) * float(W) / tw - 0.001); }
+    if (wv == 2u) { const float minV = float((clo >> 24) | ((chi & 0x3u) << 8)), maxV = float((chi >> 2) & 0x3FFu); y = clamp(y, minV * float(H) / th, (maxV + 1.0) * float(H) / th - 0.001); }
+    if (!texLinear(s)) return replAt(base, W, H, int(floor(x)), int(floor(y)), wu, wv);
+    x -= 0.5; y -= 0.5;
+    const int x0 = int(floor(x)), y0 = int(floor(y));
+    const float fx = x - float(x0), fy = y - float(y0);
+    const vec4 c00 = vec4((uvec4(replAt(base, W, H, x0, y0, wu, wv)) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+    const vec4 c10 = vec4((uvec4(replAt(base, W, H, x0 + 1, y0, wu, wv)) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+    const vec4 c01 = vec4((uvec4(replAt(base, W, H, x0, y0 + 1, wu, wv)) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+    const vec4 c11 = vec4((uvec4(replAt(base, W, H, x0 + 1, y0 + 1, wu, wv)) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+    const uvec4 c = uvec4(clamp(mix(mix(c00, c10, fx), mix(c01, c11, fx), fy) + 0.5, 0.0, 255.0));
+    return c.x | (c.y << 8) | (c.z << 16) | (c.w << 24);
+}
+
+// filtering: the game's choice (bit 0), or the menu's (bits 4-6: mode + 1; 1 = nearest, 2 = bilinear, 4 = bilinear
+// except sprites). With anti-aliasing / 2x the PS2 pixel itself (sample 0) keeps the game's filtering, so what the game
+// reads back stays exact; the extra samples (what is shown) get the menu's.
+bool texLinear(uint s)
+{
+    const uint w = S(s, 31u), m = (w >> 4) & 7u;
+    if (m == 0u || (SSK > 1u && g_plane == 0u)) return (w & 1u) != 0u;
+    if (m == 1u) return false;
+    if (m == 4u) return (w & 0x80u) != 0u ? (w & 1u) != 0u : true;
+    return true;
+}
+
+// display samples (2x-4x sub-pixels, anti-aliasing): plain GPU math, no exact rounding (only sample 0, the pixel the
+// game reads back, needs the bit-exact path below)
+// one texel for the display samples: from the decoded copy when the texture has one (state words 36..38), else exact
+uint samplePointD(uint s, int u, int v)
+{
+    const uint base = S(s, 36u);
+    if (base == 0u) return samplePoint(s, u, v);
+    const uint clo = S(s, 26u), chi = S(s, 27u);
+    const uint wu = clo & 3u, wv = (clo >> 2) & 3u;
+    const uint minU = (clo >> 4) & 0x3FFu, maxU = (clo >> 14) & 0x3FFu, minV = (clo >> 24) | ((chi & 0x3u) << 8), maxV = (chi >> 2) & 0x3FFu;
+    u = wrapCoord(u, int(S(s, 29u)), wu, minU, maxU);
+    v = wrapCoord(v, int(S(s, 30u)), wv, minV, maxV);
+    const uint W = S(s, 37u), H = S(s, 38u);
+    if (uint(u) >= W || uint(v) >= H) return samplePoint(s, u, v);
+    return decTex[base - 1u + uint(v) * W + uint(u)];
+}
+
+// 13 Dec: texture footprint of the display sample being shaded, in texels of the original per display pixel (set by
+// shadeTriangle from the exact triangle gradients; g_grad false = unknown, e.g. sprites -> no mipmaps)
+bool g_grad = false; vec2 g_dx = vec2(0.0), g_dy = vec2(0.0);
+vec2 g_g0 = vec2(0.0), g_g1 = vec2(0.0), g_g2 = vec2(0.0);
+// 13 Dec: one texel of the scaled-up copy / its mipmaps; the wrap rules of the original in texel space times F, per level
+int lvWrap(int c, uint F, uint l, int size, int lsize, uint mode, uint mn, uint mx)
+{
+    if (mode == 0u) { const int n = max((size * int(F)) >> l, 1); return clamp(((c % n) + n) % n, 0, lsize - 1); }
+    if (mode == 1u) return clamp(c, 0, lsize - 1);
+    return clamp(c, int((mn * F) >> l), max(int(((mx + 1u) * F) >> l), 1) - 1);   // region clamp
+}
+vec4 lvTexel(uint base, uint LW, int x, int y) { return vec4((uvec4(decTex[base + uint(y) * LW + uint(x)]) >> uvec4(0, 8, 16, 24)) & 0xFFu); }
+vec4 lvBilinear(uint base, uint LW, uint LH, uint F, uint l, float x, float y, int tw, int th, uint wu, uint wv, uvec4 mm)
+{
+    x -= 0.5; y -= 0.5;
+    const int x0 = int(floor(x)), y0 = int(floor(y));
+    const float fx = x - float(x0), fy = y - float(y0);
+    const int xa = lvWrap(x0, F, l, tw, int(LW), wu, mm.x, mm.y), xb = lvWrap(x0 + 1, F, l, tw, int(LW), wu, mm.x, mm.y);
+    const int ya = lvWrap(y0, F, l, th, int(LH), wv, mm.z, mm.w), yb = lvWrap(y0 + 1, F, l, th, int(LH), wv, mm.z, mm.w);
+    return mix(mix(lvTexel(base, LW, xa, ya), lvTexel(base, LW, xb, ya), fx), mix(lvTexel(base, LW, xa, yb), lvTexel(base, LW, xb, yb), fx), fy);
+}
+// level l of the chain: base word and size (levels follow each other behind level 0)
+void lvAt(uint base0, uint RW, uint RH, uint l, out uint base, out uint LW, out uint LH)
+{
+    base = base0; LW = RW; LH = RH;
+    for (uint k = 0u; k < l; ++k) { base += LW * LH; LW = max(LW >> 1, 1u); LH = max(LH >> 1, 1u); }
+}
+vec4 lvSample(uint base0, uint RW, uint RH, uint F, float lod, bool tril, float x, float y, int tw, int th, uint wu, uint wv, uvec4 mm)
+{
+    const uint l0 = uint(floor(lod)); const float fr = lod - float(l0);
+    uint b, w, h;
+    if (!tril) { const uint l = uint(floor(lod + 0.5)); lvAt(base0, RW, RH, l, b, w, h); return lvBilinear(b, w, h, F, l, x / float(1u << l), y / float(1u << l), tw, th, wu, wv, mm); }
+    lvAt(base0, RW, RH, l0, b, w, h);
+    const vec4 a = lvBilinear(b, w, h, F, l0, x / float(1u << l0), y / float(1u << l0), tw, th, wu, wv, mm);
+    if (fr < 1.0e-3) return a;
+    const uint l1 = l0 + 1u; uint b1 = b + w * h, w1 = max(w >> 1, 1u), h1 = max(h >> 1, 1u);
+    return mix(a, lvBilinear(b1, w1, h1, F, l1, x / float(1u << l1), y / float(1u << l1), tw, th, wu, wv, mm), fr);
+}
+#ifdef HW_TEX
+// 17 Dec 2026, new own renderer step 2: the same copy as a real GPU texture (ts2gs_core.h hwTexFor), filtered by the hardware
+layout(binding = 0) uniform sampler2D u_tex;
+uniform uint u_hwTex;
+#endif
+uint sampleHi(uint s, float texUf, float texVf, uint clo, uint chi, uint wu, uint wv)
+{
+    const uint w39 = S(s, 39u), F = 1u << ((w39 >> 28) & 3u), base = (w39 & 0x0FFFFFFFu) - 1u;
+    const uint RW = S(s, 37u) * F, RH = S(s, 38u) * F, m = S(s, 40u), levels = m & 15u;
+    const int tw = int(S(s, 29u)), th = int(S(s, 30u));
+    const uvec4 mm = uvec4((clo >> 4) & 0x3FFu, (clo >> 14) & 0x3FFu, (clo >> 24) | ((chi & 0x3u) << 8), (chi >> 2) & 0x3FFu);
+    const float x = texUf * float(F), y = texVf * float(F);
+    vec4 c;
+#ifdef HW_TEX
+    if (u_hwTex != 0u)
+    {
+        const vec2 sz = vec2(float(RW), float(RH)), uv = vec2(x, y) / sz;
+        if (levels == 0u || !g_grad) c = textureLod(u_tex, uv, 0.0);
+        else
+        {   // 17 Dec (full test: rock wall 4 % softer with the GPU's own level choice): the same level and taps as the buffer
+            // path below, each tap one hardware-filtered read (bilinear, trilinear between two levels when wanted)
+            const vec2 dx = g_dx * float(F), dy = g_dy * float(F);
+            const float lx = length(dx), ly = length(dy), major = max(lx, ly), minor = max(min(lx, ly), 1.0);
+            const uint aMax = 1u << ((m >> 4) & 7u);
+            const uint N = major <= float(F) ? 1u : uint(clamp(ceil(major / minor - 0.01), 1.0, float(aMax)));
+            const float lod = clamp(log2(max(major / float(N), 1.0e-6)), 0.0, float(levels));
+            if (lod <= 0.0 && N == 1u) c = textureLod(u_tex, uv, 0.0);
+            else
+            {
+                const vec2 axis = (lx > ly ? dx : dy) / sz; c = vec4(0.0);
+                for (uint k = 0u; k < N; ++k) c += textureLod(u_tex, uv + axis * ((float(k) + 0.5) / float(N) - 0.5), lod);
+                c /= float(N);
+            }
+        }
+        const uvec4 o = uvec4(clamp(c * 255.0 + 0.5, 0.0, 255.0));
+        return o.x | (o.y << 8) | (o.z << 16) | (o.w << 24);
+    }
+#endif
+    if (levels == 0u || !g_grad) c = lvBilinear(base, RW, RH, F, 0u, x, y, tw, th, wu, wv, mm);
+    else
+    {
+        // footprint in texels of level 0; anisotropic: up to N taps along the long axis, each at the level of the short one
+        const vec2 dx = g_dx * float(F), dy = g_dy * float(F);
+        const float lx = length(dx), ly = length(dy), major = max(lx, ly);
+        // j4274: taps and coarser levels only when the texture is shrunk (more than one texel per pixel along an axis);
+        // when it is magnified, spreading taps over the footprint only averaged neighbours (front wall -26 % detail)
+        const float minor = max(min(lx, ly), 1.0);
+        const uint aMax = 1u << ((m >> 4) & 7u);
+        // j4276: level 0 is the copy scaled up by F, its extra texels are smooth (Catmull-Rom of the original). Up to F
+        // level-0 texels per pixel nothing aliases, so the chain is entered gently (0 at sqrt(F), log2 F at 1:1 of the
+        // original) and only follows the plain rule once the original itself is shrunk. Measured: plain rule -26 % detail.
+        const float lF = float((w39 >> 28) & 3u);
+        // j4282 (measured with a footprint colour view): the near walls of a level sit at 1-2 original texels per pixel at
+        // 3x; filtering them to the original resolution read as blurrier than the emulator (-14 %), so a bias of one level
+        // (like games ship with): the chain starts at 2 original texels per pixel, where the shimmer begins to show
+        const uint N = major <= float(F) ? 1u : uint(clamp(ceil(major / minor - 0.01), 1.0, float(aMax)));
+        // 15 Dec 2026 (user: "our picture is unclear next to PCSX2"; measured: 25-30 % more pixel-level noise than PCSX2 at the
+        // same coarse detail, the fence and fir moire): the one-level sharp bias of j4282 made shrunk textures alias. Back to
+        // the plain rule (one texel per pixel), like the hardware and the emulator. TS2_LODBIAS at build: old = 1.0
+#ifndef TS2_LODBIAS
+#define TS2_LODBIAS 1.0
+#endif
+        const float lm = log2(max(major / float(N), 1.0e-6)) - TS2_LODBIAS;
+        // 15 Dec 2026 evening (same-frame comparison with PCSX2: firs and fence are minified about 1.3 original texels per
+        // pixel at 4x; the two "sharp" rules, one level of bias and holding level 0 until the original itself shrinks, kept
+        // them on the 4x copy = shrunk 5x without any filtering: a fine hatch pattern, half the real mid-size structure
+        // gone). The plain rule every GPU uses: level = log2(texels per pixel), blended between two levels.
+#ifdef TS2_LODALT
+        const float lod = clamp(lm <= lF ? 0.0 : lm, 0.0, float(levels));
+#else
+        const float lod = clamp(log2(max(major / float(N), 1.0e-6)), 0.0, float(levels));
+#endif
+        const bool tril = ((m >> 7) & 1u) != 0u;
+        if (lod <= 0.0 && N == 1u) c = lvBilinear(base, RW, RH, F, 0u, x, y, tw, th, wu, wv, mm);
+        else
+        {
+            const vec2 axis = lx > ly ? dx : dy;
+            c = vec4(0.0);
+            for (uint k = 0u; k < N; ++k)
+            {
+                const vec2 o = axis * ((float(k) + 0.5) / float(N) - 0.5);
+                c += lvSample(base, RW, RH, F, lod, tril, x + o.x, y + o.y, tw, th, wu, wv, mm);
+            }
+            c /= float(N);
+        }
+    }
+    const uvec4 o = uvec4(clamp(c + 0.5, 0.0, 255.0));
+    return o.x | (o.y << 8) | (o.z << 16) | (o.w << 24);
+}
+
+// 15 Dec 2026: the game's own mip levels (state words 41..47, ts2gs_core.h psMips). Sample 0 (the pixel the game can read
+// back) takes the level the PS2 picks from Q: LOD = log2(1/|Q|) * 2^L + K (LCM 0) or K (LCM 1). The display samples at
+// 2x-4x pick like a GPU at the drawn resolution with anisotropic taps (what PCSX2's hardware renderer does with the
+// same levels): the PS2 formula is made for 1x and was 24 % less detailed on the dam tunnel floor than PCSX2.
+// MMIN 2/4 nearest level, 3/5 blend of two; 4/5 bilinear inside a level.
+uint psMipTexel(uint s, uint l, int x, int y)
+{
+    const uint W = max(S(s, 37u) >> l, 1u), H = max(S(s, 38u) >> l, 1u);
+    const uint clo = S(s, 26u), wu = clo & 3u, wv = (clo >> 2) & 3u;
+    x = wu == 0u ? ((x % int(W)) + int(W)) % int(W) : clamp(x, 0, int(W) - 1);
+    y = wv == 0u ? ((y % int(H)) + int(H)) % int(H) : clamp(y, 0, int(H) - 1);
+    const uint base = l == 0u ? S(s, 36u) : S(s, 41u + l);
+    return decTex[base - 1u + uint(y) * W + uint(x)];
+}
+vec4 psMipLevel(uint s, uint l, float tu, float tv, bool lin)
+{
+    const float f = 1.0 / float(1u << l); tu *= f; tv *= f;
+    if (!lin) return vec4((uvec4(psMipTexel(s, l, int(floor(tu)), int(floor(tv)))) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+    const float su = tu - 0.5, sv = tv - 0.5; const int x0 = int(floor(su)), y0 = int(floor(sv));
+    const float fx = su - float(x0), fy = sv - float(y0);
+    #define PMT(xx, yy) vec4((uvec4(psMipTexel(s, l, xx, yy)) >> uvec4(0, 8, 16, 24)) & 0xFFu)
+    const vec4 r = mix(mix(PMT(x0, y0), PMT(x0 + 1, y0), fx), mix(PMT(x0, y0 + 1), PMT(x0 + 1, y0 + 1), fx), fy);
+    #undef PMT
+    return r;
+}
+vec4 psMipAt(uint s, float lod, uint lv, uint mmin, bool lin, float tu, float tv)
+{
+    lod = clamp(lod, 0.0, float(lv));
+    if (mmin == 3u || mmin == 5u)
+    {
+        const uint l0 = uint(floor(lod)); const float fr = lod - float(l0);
+        vec4 c = psMipLevel(s, l0, tu, tv, lin);
+        if (fr > 1.0e-3 && l0 < lv) c = mix(c, psMipLevel(s, l0 + 1u, tu, tv, lin), fr);
+        return c;
+    }
+    return psMipLevel(s, min(uint(floor(lod + 0.5)), lv), tu, tv, lin);
+}
+// true when the game's mip chain decides this sample: out = the texel
+bool psMip(uint s, float texUf, float texVf, float q, out uint outT)
+{
+    const uint w = S(s, 41u);
+    if ((w & 1u) == 0u) return false;
+    const uint lv = (w >> 1) & 7u, mmin = (w >> 4) & 7u;
+    const bool lin = mmin >= 4u || texLinear(s);
+    vec4 c;
+    if (g_grad)
+    {
+        const float lx = length(g_dx), ly = length(g_dy), major = max(lx, ly), minor = max(min(lx, ly), 1.0e-6);
+        if (major <= 1.0) return false;   // magnified: level 0, the usual path
+        const uint N = uint(clamp(ceil(major / minor - 0.01), 1.0, 16.0));
+        const float lod = log2(major / float(N));
+        const vec2 axis = lx > ly ? g_dx : g_dy;
+        c = vec4(0.0);
+        for (uint k = 0u; k < N; ++k)
+        {
+            const vec2 o = axis * ((float(k) + 0.5) / float(N) - 0.5);
+            c += psMipAt(s, lod, lv, mmin, lin, texUf + o.x, texVf + o.y);
+        }
+        c /= float(N);
+    }
+    else
+    {
+        const float K = float(int(w << 4) >> 20) / 16.0;
+        const bool fst = (S(s, 15u) & 16u) != 0u;
+        const float lod = ((w >> 7) & 1u) != 0u || fst ? K : log2(1.0 / max(abs(q), 1.0e-20)) * float(1u << ((w >> 8) & 3u)) + K;
+        if (lod <= 0.0) return false;
+        if ((mmin == 2u || mmin == 4u) && lod < 0.5) return false;
+        c = psMipAt(s, lod, lv, mmin, lin, texUf, texVf);
+    }
+    const uvec4 o = uvec4(clamp(c + 0.5, 0.0, 255.0));
+    outT = o.x | (o.y << 8) | (o.z << 16) | (o.w << 24);
+    return true;
+}
+
+#ifdef HIRES
+// one sample of a self-drawn texture on its NxN grid: grid point (hx, hy) = PS2 texel (hx / N, hy / N), sub-pixel
+// (hx mod N, hy mod N) = plane 1 + sx + N * sy (samplePos order); words without samples of their own give sample 0
+uint rtGridTexel(uint s, int hx, int hy)
+{
+    const int N = int(HIRES);
+    const int tu = hx >= 0 ? hx / N : -((-hx + N - 1) / N), tv = hy >= 0 ? hy / N : -((-hy + N - 1) / N);
+    const int sx = hx - tu * N, sy = hy - tv * N;
+    g_plane = 1u + uint(sx) + uint(N) * uint(sy);
+    return samplePointD(s, tu, tv);
+}
+#endif
+uint sampleTextureFast(uint s, float ss, float tt, float q, uint u, uint v)
+{
+    float texUf, texVf;
+    if ((S(s, 15u) & 16u) != 0u) { texUf = float(u) * 0.0625; texVf = float(v) * 0.0625; }
+    else { const float iq = 1.0 / fabsQ(q); texUf = ss * iq * float(S(s, 29u)); texVf = tt * iq * float(S(s, 30u)); }
+    if (S(s, 33u) != 0u) return sampleRepl(s, S(s, 33u) - 1u, texUf, texVf);
+    { uint mt; if (psMip(s, texUf, texVf, q, mt)) return mt; }
+    // 13 Dec: texture quality high/ultra - bilinear display samples read the copy scaled up by F (gs_ops op 12). Not for
+    // region repeat (wrap mode 3), 1:1 redraws and nearest filtering, those keep the original texels.
+    if (S(s, 39u) != 0u && texLinear(s) && (S(s, 31u) & 0x100u) == 0u)
+    {
+        const uint clo = S(s, 26u), chi = S(s, 27u), wu = clo & 3u, wv = (clo >> 2) & 3u;
+        if (wu != 3u && wv != 3u) return sampleHi(s, texUf, texVf, clo, chi, wu, wv);
+    }
+    // 12 Dec 2026: a primitive that redraws the frame onto itself 1:1 (ts2gs_core.h "one") reads its own sample (no
+    // snapshot behind it: the neighbours may already be drawn over)
+    if ((S(s, 31u) & 0x100u) != 0u) return samplePointD(s, int(texUf), int(texVf));
+#if defined(HIRES) && !defined(TS2_RTGRID_ALT)
+    // 15 Dec 2026 (user for days: "doubled picture, film, mushy"; same-frame comparison with PCSX2: the difference sits in
+    // fine detail only): a texture that the game drew itself (frame copies, blends of the previous frame, glow passes) holds
+    // its 2x-4x samples in the planes. The display sample k read plane k of the NEIGHBOURING PS2 pixels and blended them
+    // with PS2-pixel weights: the copy came out shifted by up to half a PS2 pixel and mixed with the sample one PS2 pixel
+    // away = a ghost over the picture. Here such textures are sampled on their own NxN grid, like PCSX2 samples its
+    // upscaled render targets: bilinear (or nearest) between the real neighbouring samples. Decoded static textures
+    // (word 36) never hold samples of their own and keep the plain path. TS2_RTGRID_ALT (shader define) = old way.
+    if (S(s, 36u) == 0u)
+    {
+        const float N = float(HIRES);
+        const uint keep = g_plane;
+        #define RTG(hx, hy) rtGridTexel(s, hx, hy)
+        if (!texLinear(s))
+        {
+            const uint t = rtGridTexel(s, int(floor(texUf * N)), int(floor(texVf * N)));
+            g_plane = keep; return t;
+        }
+        const float hx = texUf * N - 0.5, hy = texVf * N - 0.5;
+        const int x0 = int(floor(hx)), y0 = int(floor(hy));
+        const float gx = hx - float(x0), gy = hy - float(y0);
+        const vec4 a00 = vec4((uvec4(RTG(x0, y0)) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+        const vec4 a10 = vec4((uvec4(RTG(x0 + 1, y0)) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+        const vec4 a01 = vec4((uvec4(RTG(x0, y0 + 1)) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+        const vec4 a11 = vec4((uvec4(RTG(x0 + 1, y0 + 1)) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+        #undef RTG
+        g_plane = keep;
+        const uvec4 r = uvec4(clamp(mix(mix(a00, a10, gx), mix(a01, a11, gx), gy) + 0.5, 0.0, 255.0));
+        return r.x | (r.y << 8) | (r.z << 16) | (r.w << 24);
+    }
+#endif
+    if (!texLinear(s)) return samplePointD(s, int(texUf), int(texVf));
+    const float su = texUf - 0.5, sv = texVf - 0.5;
+    const int u0 = int(floor(su)), v0 = int(floor(sv));
+    const float fx = su - float(u0), fy = sv - float(v0);
+    const vec4 c00 = vec4((uvec4(samplePointD(s, u0, v0)) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+    const vec4 c10 = vec4((uvec4(samplePointD(s, u0 + 1, v0)) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+    const vec4 c01 = vec4((uvec4(samplePointD(s, u0, v0 + 1)) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+    const vec4 c11 = vec4((uvec4(samplePointD(s, u0 + 1, v0 + 1)) >> uvec4(0, 8, 16, 24)) & 0xFFu);
+    const uvec4 c = uvec4(clamp(mix(mix(c00, c10, fx), mix(c01, c11, fx), fy) + 0.5, 0.0, 255.0));
+    return c.x | (c.y << 8) | (c.z << 16) | (c.w << 24);
+}
+
+uint sampleTexture(uint s, float ss, float tt, float q, uint u, uint v)
+{
+#if defined(HW_FRAG) && defined(HWABL) && HWABL == 2
+    return 0xFF808080u;   // research (TS2_GS_HWABL=2): texture reads off
+#endif
+    // 11 Dec 2026 (M3, Deck: texture fetches 23 % of the 1x time): the exact path reads the decoded copy too when the
+    // texture has one (op 11 decodes exactly what samplePoint gives), instead of swizzled GS memory + palette per texel
+    if (SSK > 1u && g_plane != 0u) return sampleTextureFast(s, ss, tt, q, u, v);
+    precise float texUf, texVf;
+    if ((S(s, 15u) & 16u) != 0u) { texUf = fdiv(float(u), 16.0); texVf = fdiv(float(v), 16.0); }
+    else {
+        precise float invQ = fdiv(1.0, fabsQ(q));
+        precise float a = ss * invQ; texUf = a * float(S(s, 29u));
+        precise float b = tt * invQ; texVf = b * float(S(s, 30u));
+    }
+    if (S(s, 33u) != 0u) return sampleRepl(s, S(s, 33u) - 1u, texUf, texVf);
+    { uint mt; if (psMip(s, texUf, texVf, q, mt)) return mt; }
+    if (!texLinear(s)) return samplePointD(s, int(texUf), int(texVf));
+    precise float su = texUf - 0.5, sv = texVf - 0.5;
+    int u0 = int(floor(su)), v0 = int(floor(sv));
+    precise float fx = su - float(u0), fy = sv - float(v0);
+    if (fx == 0.0 && fy == 0.0) return samplePointD(s, u0, v0);
+    uvec4 c00 = (uvec4(samplePointD(s, u0, v0)) >> uvec4(0, 8, 16, 24)) & 0xFFu;
+    uvec4 c10 = (uvec4(samplePointD(s, u0 + 1, v0)) >> uvec4(0, 8, 16, 24)) & 0xFFu;
+    uvec4 c01 = (uvec4(samplePointD(s, u0, v0 + 1)) >> uvec4(0, 8, 16, 24)) & 0xFFu;
+    uvec4 c11 = (uvec4(samplePointD(s, u0 + 1, v0 + 1)) >> uvec4(0, 8, 16, 24)) & 0xFFu;
+    precise vec4 a00 = vec4(c00), a10 = vec4(c10), a01 = vec4(c01), a11 = vec4(c11);
+    precise vec4 dt = (a10 - a00) * fx; precise vec4 top = a00 + dt;
+    precise vec4 db = (a11 - a01) * fx; precise vec4 bot = a01 + db;
+    precise vec4 dv = (bot - top) * fy; precise vec4 val = top + dv;
+    precise vec4 mag = abs(val);
+    ivec4 whole = ivec4(mag);
+    precise vec4 frac = mag - vec4(whole);
+    whole += ivec4(greaterThanEqual(frac, vec4(0.5)));
+    whole = mix(whole, -whole, lessThan(val, vec4(0.0)));
+    whole = clamp(whole, ivec4(0), ivec4(255));
+    return uint(whole.x) | (uint(whole.y) << 8) | (uint(whole.z) << 16) | (uint(whole.w) << 24);
+}
+
+uvec4 combineTexture(uint s, uvec4 v, uint texel)
+{
+    uvec4 t = (uvec4(texel) >> uvec4(0, 8, 16, 24)) & 0xFFu;
+    bool tcc = S(s, 21u) != 0u;
+    uint tfx = S(s, 22u);
+    if (tfx == 0u) return uvec4(uvec3(clamp(ivec3((t.rgb * v.rgb) >> 7), 0, 255)), tcc ? uint(clampU8(int((t.a * v.a) >> 7))) : v.a);
+    if (tfx == 2u || tfx == 3u) {
+        uvec3 c = uvec3(clamp(ivec3((t.rgb * v.rgb) >> 7) + int(v.a), 0, 255));
+        uint a = tcc ? (tfx == 2u ? uint(clampU8(int(t.a + v.a))) : t.a) : v.a;
+        return uvec4(c, a);
+    }
+    return uvec4(t.rgb, tcc ? t.a : v.a);
+}
+
+bool alphaPass(uint test, uint a)
+{
+    if ((test & 1u) == 0u) return true;
+    uint atst = (test >> 1) & 7u, aref = (test >> 4) & 0xFFu;
+    if (atst == 0u) return false; if (atst == 1u) return true;
+    if (atst == 2u) return a < aref; if (atst == 3u) return a <= aref;
+    if (atst == 4u) return a == aref; if (atst == 5u) return a >= aref;
+    if (atst == 6u) return a > aref; return a != aref;
+}
+
+// does this state read the frame buffer it draws to (blending, masks, destination alpha test)?
+bool readsDest(uint s) { return (S(s, 15u) & 8u) != 0u || S(s, 3u) != 0u || ((S(s, 11u) >> 14) & 1u) != 0u; }
+bool zUsed(uint s) { return S(s, 6u) == 0u || ((S(s, 11u) >> 17) & 3u) >= 2u; }
+// frame and Z addresses of a pixel: located once, used for every sample
+struct PixLoc { uint fba, fsh, fsz, zba, zsh, zsz; };
+bool locatePixel(uint s, int x, int y, out PixLoc L)
+{
+    if (x < int(S(s, 7u)) || x > int(S(s, 8u)) || y < int(S(s, 9u)) || y > int(S(s, 10u))) return false;
+    gsLocate(S(s, 2u), S(s, 0u), S(s, 1u), uint(x), uint(y), L.fba, L.fsh, L.fsz);
+    gsLocate(S(s, 5u), S(s, 4u), S(s, 1u), uint(x), uint(y), L.zba, L.zsh, L.zsz);
+    return true;
+}
+bool locExpanded(uint s, PixLoc L, out bool zExp)
+{
+    zExp = SSK > 1u && zUsed(s) && isExpandedWord(L.zba >> 2);
+    return isExpandedWord(L.fba >> 2);
+}
+void writePixelL(uint s, PixLoc L, uint z, uvec4 c, uint fog);
+void writePixel(uint s, int x, int y, uint z, uvec4 c, uint fog)
+{
+    PixLoc L;
+    if (locatePixel(s, x, y, L)) writePixelL(s, L, z, c, fog);
+}
+void writePixelL(uint s, PixLoc L, uint z, uvec4 c, uint fog)
+{
+#if defined(ABLATE) && ABLATE == 10
+    if (c.x != 12345u) return;   // research: no writes at all
+#endif
+    uint flags = S(s, 15u);
+    if ((flags & 4u) != 0u) {
+        uint fc = S(s, 17u), inv = 255u - fog;
+        uvec3 fcol = (uvec3(fc) >> uvec3(0, 8, 16)) & 0xFFu;
+        c.rgb = ((uvec3(fog) * c.rgb) >> 8) + ((uvec3(inv) * fcol) >> 8);
+        c.rgb &= 0xFFu;
+    }
+    uint fbp = S(s, 0u), fbw = S(s, 1u), fpsm = S(s, 2u), fbmsk = S(s, 3u);
+    uint zbp = S(s, 4u), zpsm = S(s, 5u);
+    uint test = S(s, 11u);
+    bool wRgb = true, wA = true, wZ = true;
+    if (!alphaPass(test, c.a)) {
+        uint afail = (test >> 12) & 3u;
+        if (afail == 1u) wZ = false;
+        else if (afail == 2u) { wRgb = false; wA = false; }
+        else if (afail == 3u) { wZ = false; if (fpsm == PSM_CT32) wA = false; }
+        else { wRgb = false; wA = false; wZ = false; }
+        if (!wRgb && !wA && !wZ) return;
+    }
+    uint ztm = (test >> 17) & 3u;
+    bool abe = (flags & 8u) != 0u;
+    bool wFb = wRgb || wA;
+    bool keepDstA = wRgb && !wA && fpsm == PSM_CT32;
+    bool date = ((test >> 14) & 1u) != 0u;
+    bool dateRead = date && (fpsm == PSM_CT32 || fpsm == PSM_CT16 || fpsm == PSM_CT16S);
+    bool frmw = dateRead || (wFb && (fbmsk != 0u || abe || keepDstA));
+    uint raw = 0u, fb = 0u;
+    if (frmw) {
+        raw = gsReadLoc(false, fpsm, L.fba, L.fsh, L.fsz); fb = raw;
+        if (bitsPerPixel(fpsm) == 16u) fb = rgba5551To8888(fb);
+        else if (fpsm == PSM_CT24) fb |= 0x80000000u;
+    }
+    if (date) {
+        bool datm = ((test >> 15) & 1u) != 0u;
+        if (fpsm == PSM_CT32 && (((raw >> 31) & 1u) != 0u) != datm) return;
+        if ((fpsm == PSM_CT16 || fpsm == PSM_CT16S) && (((raw >> 15) & 1u) != 0u) != datm) return;
+    }
+    if (ztm == 0u) return;
+    if (ztm >= 2u) {
+        uint sz = gsReadLoc(false, zpsm, L.zba, L.zsh, L.zsz);
+        if (ztm == 2u ? !(z >= sz) : !(z > sz)) return;
+    }
+    if (wFb) {
+        if (abe) {
+            uvec4 d = (uvec4(fb) >> uvec4(0, 8, 16, 24)) & 0xFFu;
+            if (!(S(s, 16u) != 0u && (c.a & 0x80u) == 0u)) {
+                uint ar = S(s, 12u);
+                uint as = ar & 3u, bs = (ar >> 2) & 3u, cs = (ar >> 4) & 3u, ds = (ar >> 6) & 3u, fix = S(s, 13u) & 0xFFu;
+                int ca = cs == 0u ? int(c.a) : cs == 1u ? int(d.a) : int(fix);
+                ivec3 sc = ivec3(c.rgb), dc = ivec3(d.rgb);
+                ivec3 A = as == 0u ? sc : as == 1u ? dc : ivec3(0);
+                ivec3 B = bs == 0u ? sc : bs == 1u ? dc : ivec3(0);
+                ivec3 D = ds == 0u ? sc : ds == 1u ? dc : ivec3(0);
+                c.rgb = uvec3(clamp((((A - B) * ca) >> 7) + D, 0, 255));
+            }
+        }
+        if (wA && (S(s, 14u) & 1u) != 0u && fpsm != PSM_CT24) c.a |= 0x80u;
+        uint px = c.r | (c.g << 8) | (c.b << 16) | (c.a << 24);
+        if (fbmsk != 0u) px = (px & ~fbmsk) | (fb & fbmsk);
+        if (keepDstA) px = (px & 0xFFFFFFu) | (fb & 0xFF000000u);
+        if (bitsPerPixel(fpsm) == 16u) px = rgba8888To5551(px);
+        gsWriteLoc(fpsm, L.fba, L.fsh, L.fsz, px);
+    }
+    if (wZ && S(s, 6u) == 0u) gsWriteLoc(zpsm, L.zba, L.zsh, L.zsz, z);
+}
+
+uvec4 unpackC(uint c) { return (uvec4(c) >> uvec4(0, 8, 16, 24)) & 0xFFu; }
+// 13 Dec: early depth test. On the GS a sample that fails the depth test is not written at all (colour and depth), whatever
+// its colour, alpha test or blending: so it need not be shaded. Same read and compare as writePixelL (which repeats it);
+// g_plane must name the sample. TS2_GS_ABLATE=23 switches it off (research).
+bool zEarlyFail(uint s, PixLoc L, uint z)
+{
+#if defined(ABLATE) && ABLATE == 23
+    return false;
+#endif
+    const uint ztm = (S(s, 11u) >> 17) & 3u;
+    if (ztm == 0u) return true;
+    if (ztm == 1u) return false;
+    const uint sz = gsReadLoc(false, S(s, 5u), L.zba, L.zsh, L.zsz);
+    return ztm == 2u ? !(z >= sz) : !(z > sz);
+}
+
+// colour and fog of a triangle at barycentrics w (exactly the CPU renderer's arithmetic)
+void shadeTriangle(uint p, uint s, float w0, float w1, float w2, out uvec4 c, out uint fogOut)
+{
+    uint flags = S(s, 15u);
+#if defined(ABLATE) && ABLATE == 4
+    if (g_plane != 0u) flags &= ~2u;   // research: sub-pixels without texture
+#endif
+#if defined(ABLATE) && ABLATE == 9
+    flags &= ~2u;   // research: no texture at all
+#endif
+    uvec4 c0 = unpackC(pu(p, 20u)), c1 = unpackC(pu(p, 21u)), c2 = unpackC(pu(p, 22u));
+    if ((flags & 1u) != 0u) {
+        precise vec4 a = vec4(c0) * w0; precise vec4 b = vec4(c1) * w1; precise vec4 d = vec4(c2) * w2;
+        precise vec4 sum = (a + b) + d;
+        c = uvec4(clamp(ivec4(sum), 0, 255));
+    } else c = c2;
+    if ((flags & 2u) != 0u) {
+        uint texel;
+        if ((flags & 16u) != 0u) {
+            uint uv0 = pu(p, 33u), uv1 = pu(p, 34u), uv2 = pu(p, 35u);
+            precise float uu = (float(uv0 & 0xFFFFu) * w0 + float(uv1 & 0xFFFFu) * w1) + float(uv2 & 0xFFFFu) * w2;
+            precise float vv = (float(uv0 >> 16) * w0 + float(uv1 >> 16) * w1) + float(uv2 >> 16) * w2;
+#if defined(HIRES) && !defined(NO_UVCLAMP)
+            if (g_plane != 0u)
+            {   // 13 Dec (lines/seams at 2x-4x, "white stripes"): a sub-pixel at the very edge of a primitive filtered half a
+                // texel past the primitive's own texture area (the neighbour texel, or the far side when it wraps); the PS2
+                // pixel centre never got that close. Sub-pixels keep half a texel inside the vertex texture range (the
+                // idea of PCSX2's sprite rounding/texture offset fixes). Sample 0 stays exact.
+                const vec3 us = vec3(float(uv0 & 0xFFFFu), float(uv1 & 0xFFFFu), float(uv2 & 0xFFFFu));
+                const vec3 vs = vec3(float(uv0 >> 16), float(uv1 >> 16), float(uv2 >> 16));
+                const float u0 = min(us.x, min(us.y, us.z)), u1 = max(us.x, max(us.y, us.z));
+                const float v0 = min(vs.x, min(vs.y, vs.z)), v1 = max(vs.x, max(vs.y, vs.z));
+                if (u1 - u0 > 16.0) uu = clamp(uu, u0 + 8.0, u1 - 8.0);
+                if (v1 - v0 > 16.0) vv = clamp(vv, v0 + 8.0, v1 - 8.0);
+            }
+#endif
+            texel = sampleTexture(s, 0.0, 0.0, 1.0, uint(int(uu)) & 0xFFFFu, uint(int(vv)) & 0xFFFFu);
+        } else {
+            precise float is = (pf(p, 24u) * w0 + pf(p, 27u) * w1) + pf(p, 30u) * w2;
+            precise float it = (pf(p, 25u) * w0 + pf(p, 28u) * w1) + pf(p, 31u) * w2;
+            precise float iq = (pf(p, 26u) * w0 + pf(p, 29u) * w1) + pf(p, 32u) * w2;
+#if defined(HIRES) && !defined(NO_UVCLAMP)
+            if (g_plane != 0u && abs(iq) > 1.0e-20)
+            {   // the same half-texel limit for S/T/Q textures (normalised coordinates, per-vertex S/Q and T/Q)
+                const vec3 q3 = vec3(pf(p, 26u), pf(p, 29u), pf(p, 32u));
+                if (all(greaterThan(abs(q3), vec3(1.0e-20))))
+                {
+                    const vec3 u3 = vec3(pf(p, 24u), pf(p, 27u), pf(p, 30u)) / q3, v3 = vec3(pf(p, 25u), pf(p, 28u), pf(p, 31u)) / q3;
+                    const float hu = 0.5 / float(S(s, 29u)), hv = 0.5 / float(S(s, 30u));
+                    const float a0 = min(u3.x, min(u3.y, u3.z)), a1 = max(u3.x, max(u3.y, u3.z));
+                    const float b0 = min(v3.x, min(v3.y, v3.z)), b1 = max(v3.x, max(v3.y, v3.z));
+                    float uq = is / iq, vq = it / iq;
+                    if (a1 - a0 > 4.0 * hu) uq = clamp(uq, a0 + hu, a1 - hu);
+                    if (b1 - b0 > 4.0 * hv) vq = clamp(vq, b0 + hv, b1 - hv);
+                    is = uq * iq; it = vq * iq;
+                }
+            }
+#endif
+#ifdef HIRES
+            if (g_plane != 0u && (S(s, 40u) != 0u || (S(s, 41u) & 1u) != 0u))
+            {   // 13 Dec: footprint for mipmaps/anisotropic: d(S/Q)/dx = (dS*Q - S*dQ)/Q^2, times the texture size, per display pixel
+                const vec2 dS = pf(p, 24u) * g_g0 + pf(p, 27u) * g_g1 + pf(p, 30u) * g_g2;
+                const vec2 dT = pf(p, 25u) * g_g0 + pf(p, 28u) * g_g1 + pf(p, 31u) * g_g2;
+                const vec2 dQ = pf(p, 26u) * g_g0 + pf(p, 29u) * g_g1 + pf(p, 32u) * g_g2;
+                const float q2 = max(iq * iq, 1.0e-12), tw = float(S(s, 29u)), th = float(S(s, 30u)), k = 1.0 / float(HIRES);
+                const vec2 dU = (dS * iq - is * dQ) / q2 * tw * k, dV = (dT * iq - it * dQ) / q2 * th * k;
+                g_dx = vec2(dU.x, dV.x); g_dy = vec2(dU.y, dV.y); g_grad = true;
+            }
+#endif
+            texel = sampleTexture(s, is, it, iq, 0u, 0u);
+            g_grad = false;
+        }
+        c = combineTexture(s, c, texel);
+    }
+    uint fg = pu(p, 23u);
+    precise float ff = (float(fg & 0xFFu) * w0 + float((fg >> 8) & 0xFFu) * w1) + float((fg >> 16) & 0xFFu) * w2;
+    fogOut = uint(clampU8(int(ff)));
+}
+
+// barycentrics at a position inside the pixel (CPU renderer arithmetic; sample 0 = centre)
+bool baryAt(uint p, float px, float py, out float w0, out float w1, out float w2)
+{
+    precise float fx0 = pf(p, 6u), fy0 = pf(p, 7u), fx1 = pf(p, 8u), fy1 = pf(p, 9u), fx2 = pf(p, 10u), fy2 = pf(p, 11u);
+    float winding = pf(p, 12u), inv = pf(p, 13u);
+    precise float e0a = (fy1 - fy2) * (px - fx2); precise float e0b = (fx2 - fx1) * (py - fy2);
+    precise float a0 = ((e0a + e0b) * winding) * inv;
+    precise float e1a = (fy2 - fy0) * (px - fx2); precise float e1b = (fx0 - fx2) * (py - fy2);
+    precise float a1 = ((e1a + e1b) * winding) * inv;
+    precise float a2 = (1.0 - a0) - a1;
+    w0 = a0; w1 = a1; w2 = a2;
+    const float eps = 1.0e-4;
+    return !(a0 < -eps || a1 < -eps || a2 < -eps);
+}
+// 14 Dec (user photos at 3x: thin dotted lines straight across the picture, also over faces and sky): two triangles that
+// share an edge both counted the sub-pixels lying within 1e-4 of it (inclusive tolerance on both sides), so alpha-blended
+// quads (fades, overlays, snow layers drawn as two triangles) blended twice along their diagonal. Sub-pixels now use exact,
+// watertight edge functions with the top-left rule like the GS: the shared edge is evaluated in one fixed vertex order, so
+// both triangles get exactly opposite values and every sample belongs to exactly one of them.
+float edgeCanon(vec2 a, vec2 b, vec2 q)
+{
+    const bool swp = (a.y > b.y) || (a.y == b.y && a.x > b.x);
+    const vec2 s0 = swp ? b : a, s1 = swp ? a : b;
+    precise float e1 = (s1.x - s0.x) * (q.y - s0.y);
+    precise float e2 = (s1.y - s0.y) * (q.x - s0.x);
+    precise float e = e1 - e2;
+    return swp ? -e : e;
+}
+bool coverTL(uint p, float px, float py)
+{
+    const vec2 v0 = vec2(pf(p, 6u), pf(p, 7u)), v1 = vec2(pf(p, 8u), pf(p, 9u)), v2 = vec2(pf(p, 10u), pf(p, 11u));
+    const float wd = pf(p, 12u); const vec2 q = vec2(px, py);
+    // edge i is opposite vertex i (same as the weights): e0 = edge v1->v2, e1 = v2->v0, e2 = v0->v1, oriented so inside > 0
+    const vec2 A[3] = vec2[3](v1, v2, v0), B[3] = vec2[3](v2, v0, v1);
+    for (int i = 0; i < 3; ++i)
+    {
+        const float e = edgeCanon(A[i], B[i], q) * wd;   // = the weight numerator of vertex i, inside > 0
+        if (e < 0.0) return false;
+        if (e == 0.0)
+        {   // on the edge: top-left rule (the edge direction with the triangle on its inside)
+            const vec2 d = (B[i] - A[i]) * wd;
+            if (!(d.y < 0.0 || (d.y == 0.0 && d.x > 0.0))) return false;
+        }
+    }
+    return true;
+}
+uint zAt(uint p, float w0, float w1, float w2)
+{
+#if defined(ABLATE) && ABLATE == 7
+    { const float zf = float(pd(p, 14u)) * w0 + float(pd(p, 16u)) * w1 + float(pd(p, 18u)) * w2; return uint(max(zf, 0.0) + 0.5); }   // research: depth in float (cost of the double)
+#endif
+    precise double z = pd(p, 14u) * double(w0) + pd(p, 16u) * double(w1);
+    z = z + pd(p, 18u) * double(w2);
+    return uint(z + 0.5LF);
+}
+
+// sample positions inside the pixel: 0 = centre (exact GS result), then a rotated grid (4 or 8 more)
+#ifndef NO_UNROLL
+#define NO_UNROLL
+#endif
+#ifdef HIRES
+// real higher resolution (TS2_GS_SCALE=N, N = HIRES): samples 1..N*N are the sub-pixels of an NxN grid, each shaded on its
+// own (texture, colour, depth); sample 0 stays the exact PS2 pixel that the game itself reads
+vec2 samplePos(uint k)
+{
+    if (k == 0u) return vec2(0.5, 0.5);
+    const uint i = k - 1u;
+    return vec2((float(i % uint(HIRES)) + 0.5) / float(HIRES), (float(i / uint(HIRES)) + 0.5) / float(HIRES));
+}
+#else
+const vec2 SAMPLE_POS[9] = vec2[9](vec2(0.5, 0.5),
+    vec2(0.375, 0.125), vec2(0.875, 0.375), vec2(0.125, 0.625), vec2(0.625, 0.875),
+    vec2(0.0625, 0.1875), vec2(0.5625, 0.0625), vec2(0.9375, 0.5625), vec2(0.4375, 0.9375));
+vec2 samplePos(uint k) { return SAMPLE_POS[k]; }
+#endif
+
+
+void drawTriangle(uint p, uint s, int x, int y)
+{
+    float w0, w1, w2;
+    g_plane = 0u;
+    const bool c0 = baryAt(p, float(x) + 0.5, float(y) + 0.5, w0, w1, w2);
+    if (SSK > 1u)
+    {
+        // the weights are linear in x and y: a pixel whose centre lies at least half a pixel (in each axis) inside
+        // all three edges has every sample covered, without testing them one by one
+        const float wi = pf(p, 12u) * pf(p, 13u);
+        const float fx0 = pf(p, 6u), fy0 = pf(p, 7u), fx1 = pf(p, 8u), fy1 = pf(p, 9u), fx2 = pf(p, 10u), fy2 = pf(p, 11u);
+        const vec2 g0 = vec2(fy1 - fy2, fx2 - fx1) * wi, g1 = vec2(fy2 - fy0, fx0 - fx2) * wi, g2 = -(g0 + g1);
+        const float m0 = 0.5 * (abs(g0.x) + abs(g0.y)), m1 = 0.5 * (abs(g1.x) + abs(g1.y)), m2 = 0.5 * (abs(g2.x) + abs(g2.y));
+        const bool inner = c0 && w0 - m0 > 1.0e-4 && w1 - m1 > 1.0e-4 && w2 - m2 > 1.0e-4;
+#ifndef HIRES
+        const uint all = ((1u << SSK) - 1u) & ~1u;
+        uint covered = 0u;
+        if (inner) covered = all;
+        else for (uint k = 1u; k < SSK; ++k)
+        {
+            float v0, v1, v2;
+            if (baryAt(p, float(x) + samplePos(k).x, float(y) + samplePos(k).y, v0, v1, v2)) covered |= 1u << k;
+        }
+        if (covered == 0u && !c0) return;
+#else
+        // 11 Dec 2026 (Steam Deck 2x: 49.5 -> 33 fps after the coverage loop moved): a pixel of the bounding box that no
+        // sub-pixel can touch leaves at once again. m = how far an edge value moves inside one pixel, so w + m < 0 on any
+        // edge = every sample of this pixel is outside (conservative, the exact test per sample stays below)
+        if (!c0 && (w0 + m0 < -1.0e-4 || w1 + m1 < -1.0e-4 || w2 + m2 < -1.0e-4)) return;
+#endif
+        PixLoc L; if (!locatePixel(s, x, y, L)) return;
+#ifdef HIRES
+        {   // every covered sub-pixel shaded at its own position, sample 0 (the PS2 pixel) last at the centre
+            g_forceExpand = true;
+            // 13 Dec: barycentric gradients for the texture footprint (mipmaps): finite differences of the weights over one
+            // PS2 pixel (the edge gradients above are scaled for the coverage test, j4273: footprint came out too large)
+#if defined(ABLATE) && ABLATE == 15
+            if (false)   // research: no footprint gradients
+#else
+            if (S(s, 40u) != 0u || (S(s, 41u) & 1u) != 0u)   // (15 Dec: also for the game's own mip chain, else the footprint of the previous primitive was used)
+#endif
+            {   // j4305 (3 weight evaluations per pixel and primitive = 13 % of the GPU time at 3x): the weights are affine,
+                // so their change over one pixel is the same everywhere: the edge gradients above (per primitive)
+                g_g0 = g0; g_g1 = g1; g_g2 = g2;
+            }
+            // depth: the exact (double) value once at the centre; the sub-pixels add a small float step to it (double
+            // math per sub-pixel was the most expensive part at 3x/4x; sample 0 keeps the exact value)
+            const uint zc = zAt(p, w0, w1, w2);
+            const float d0 = float(pd(p, 14u) - pd(p, 18u)), d1 = float(pd(p, 16u) - pd(p, 18u));
+#if defined(ABLATE) && ABLATE == 16
+            if (false)   // research: no sub-pixels at all, only the centre
+#endif
+            NO_UNROLL for (uint k = SSK - 1u; k >= 1u; --k)
+            {
+                // coverage tested here, once per sub-pixel (the weights are needed anyway)
+                float v0, v1, v2;
+                baryAt(p, float(x) + samplePos(k).x, float(y) + samplePos(k).y, v0, v1, v2);
+#if defined(ABLATE) && ABLATE == 25
+                if (!(v0 >= -1.0e-4 && v1 >= -1.0e-4 && v2 >= -1.0e-4) && !inner) continue;   // research: old tolerant coverage
+#else
+                if (!inner && !coverTL(p, float(x) + samplePos(k).x, float(y) + samplePos(k).y)) continue;
+#endif
+                g_plane = k;
+                const float r = floor(d0 * (v0 - w0) + d1 * (v1 - w1) + 0.5);
+#ifdef TS2_ZEXAKT
+                const uint zk = zAt(p, v0, v1, v2);   // 15 Dec experiment (fir hatch pattern = depth fighting between layers?): exact depth per sub-pixel
+#else
+                const uint zk = r >= 0.0 ? zc + uint(min(r, float(0xFFFFFFFFu - zc))) : zc - uint(min(-r, float(zc)));
+#endif
+                if (zEarlyFail(s, L, zk)) continue;
+                uvec4 ck; uint fk; g_readExpanded = false;
+#if defined(ABLATE) && ABLATE == 1
+                ck = unpackC(pu(p, 22u)); fk = 255u;          // research: no shading of the sub-pixels
+#elif defined(ABLATE) && ABLATE == 3
+                { uvec4 cc; uint ff; shadeTriangle(p, s, w0, w1, w2, cc, ff); ck = cc; fk = ff; }   // research: centre colour (same work, one texel spot)
+#else
+                shadeTriangle(p, s, v0, v1, v2, ck, fk);
+#endif
+#if defined(ABLATE) && ABLATE == 2
+                if (ck.x == 12345u) writePixelL(s, L, zk, ck, fk);   // research: no writes of the sub-pixels
+#else
+                writePixelL(s, L, zk, ck, fk);
+#endif
+            }
+            g_forceExpand = false; g_plane = 0u; g_readExpanded = false;
+#if !(defined(ABLATE) && ABLATE == 14)
+            if (c0 && !zEarlyFail(s, L, zc)) { g_readExpanded = false; uvec4 c; uint fog; shadeTriangle(p, s, w0, w1, w2, c, fog); writePixelL(s, L, zc, c, fog); }   // (ABLATE 14: without the centre)
+#endif
+            return;
+        }
+#else
+        bool zExp; const bool fbExp = locExpanded(s, L, zExp);
+        if (c0 && covered == all && !zExp && (!fbExp || !readsDest(s)))
+        {   // inside the triangle: every sample gets what the centre gets (an anti-aliased word becomes plain again)
+            uvec4 c; uint fog;
+            shadeTriangle(p, s, w0, w1, w2, c, fog);
+            g_collapse = fbExp;
+            writePixelL(s, L, zAt(p, w0, w1, w2), c, fog);
+            g_collapse = false;
+            return;
+        }
+        // an edge (or anti-aliased memory under it): the samples first, sample 0 last, so a word that gets its own
+        // samples here starts from the old sample 0. Colour is shaded once at the centre (MSAA).
+        float cw0 = w0, cw1 = w1, cw2 = w2;
+        if (!c0) baryAt(p, float(x) + 0.5, float(y) + 0.5, cw0, cw1, cw2);
+        uvec4 cc; uint ff;
+        shadeTriangle(p, s, cw0, cw1, cw2, cc, ff);
+        g_forceExpand = true;
+        for (uint k = SSK - 1u; k >= 1u; --k)
+        {
+            if ((covered & (1u << k)) == 0u) continue;
+            g_plane = k;
+            float v0, v1, v2; baryAt(p, float(x) + samplePos(k).x, float(y) + samplePos(k).y, v0, v1, v2);
+            writePixelL(s, L, zAt(p, v0, v1, v2), cc, ff);
+        }
+        g_forceExpand = false; g_plane = 0u;
+        if (c0) writePixelL(s, L, zAt(p, w0, w1, w2), cc, ff);
+        return;
+#endif
+    }
+    if (c0)
+    {
+        PixLoc L; if (!locatePixel(s, x, y, L)) return;
+        const uint z = zAt(p, w0, w1, w2);
+        if (zEarlyFail(s, L, z)) return;
+        uvec4 c; uint fog;
+        shadeTriangle(p, s, w0, w1, w2, c, fog);
+        writePixelL(s, L, z, c, fog);
+    }
+}
+
+void spriteColorAt(uint p, uint s, int x, int y, vec2 o, out uvec4 cOut, out uint zOut, out uint fogOut);
+void spriteColor(uint p, uint s, int x, int y, out uvec4 cOut, out uint zOut, out uint fogOut) { spriteColorAt(p, s, x, y, vec2(0.5, 0.5), cOut, zOut, fogOut); }
+void spriteColorAt(uint p, uint s, int x, int y, vec2 o, out uvec4 cOut, out uint zOut, out uint fogOut)
+{
+    uvec4 c = unpackC(pu(p, 21u));
+    uint z = pu(p, 44u), fog = (pu(p, 23u) >> 8) & 0xFFu;
+    uint flags = S(s, 15u);
+    if ((flags & 2u) != 0u) {
+        int ux0 = pi(p, 36u), uy0 = pi(p, 37u);
+        float sw = pf(p, 38u), sh = pf(p, 39u);
+        float u0f = pf(p, 40u), v0f = pf(p, 41u), u1f = pf(p, 42u), v1f = pf(p, 43u);
+        precise float tx = fdiv(float(x - ux0) + o.x, sw);
+        precise float du = (u1f - u0f) * tx; precise float texUf = u0f + du;
+        precise float ty = fdiv(float(y - uy0) + o.y, sh);
+        precise float dv = (v1f - v0f) * ty; precise float texVf = v0f + dv;
+        uint texel;
+        if ((flags & 16u) != 0u) {
+            precise float fu = texUf * 16.0 + 0.5, fv = texVf * 16.0 + 0.5;
+            texel = sampleTexture(s, 0.0, 0.0, 1.0, uint(clamp(int(fu), 0, 0xFFFF)), uint(clamp(int(fv), 0, 0xFFFF)));
+        } else {
+            precise float ss = fdiv(texUf, float(S(s, 29u))), tt = fdiv(texVf, float(S(s, 30u)));
+            texel = sampleTexture(s, ss, tt, 1.0, 0u, 0u);
+        }
+        c = combineTexture(s, c, texel);
+    }
+    cOut = c; zOut = z; fogOut = fog;
+}
+void drawSprite(uint p, uint s, int x, int y)
+{
+    uvec4 c; uint z, fog; spriteColor(p, s, x, y, c, z, fog);
+    writePixel(s, x, y, z, c, fog);
+}
+
+
+// 17 Dec 2026 (hardware rasterization): one primitive at one PS2 pixel, everything after the bounding-box test. The tile
+// loop below and the hardware fragment shader (gs_hw_vk.frag, under pixel interlock) both call it: same writes, same order.
+// 17 Dec 2026 (new renderer): a whole line as one primitive (kind 3; ts2gs_core.h, only with the hardware path on). The
+// compute path draws the same pixels the CPU's Bresenham walk gave: on the line where the nearest pixel along the major axis
+// is this one. Words 6-9 end points (PS2 pixels), 20/21 end colours, 23 fog (two bytes), 44/45 end depths.
+float lineT(uint p, int x, int y, out bool on)
+{
+    const int x0 = int(pf(p, 6u)), y0 = int(pf(p, 7u)), x1 = int(pf(p, 8u)), y1 = int(pf(p, 9u));
+    const int dx = abs(x1 - x0), dy = abs(y1 - y0);
+    on = false;
+    if (dx == 0 && dy == 0) { on = x == x0 && y == y0; return 0.0; }
+    if (dx >= dy)
+    {
+        const float t = float(x - x0) / float(x1 - x0);
+        if (t < 0.0 || t > 1.0) return t;
+        on = y == y0 + int(floor(float(y1 - y0) * t + 0.5)); return t;
+    }
+    const float t = float(y - y0) / float(y1 - y0);
+    if (t < 0.0 || t > 1.0) return t;
+    on = x == x0 + int(floor(float(x1 - x0) * t + 0.5)); return t;
+}
+void lineColor(uint p, uint s, float t, out uvec4 c, out uint z, out uint fog)
+{
+    t = clamp(t, 0.0, 1.0);
+    const vec4 c0 = vec4(unpackC(pu(p, 20u))), c1 = vec4(unpackC(pu(p, 21u)));
+    c = (S(s, 15u) & 1u) != 0u ? uvec4(clamp(c0 + (c1 - c0) * t, 0.0, 255.0)) : uvec4(c1);
+    {   // no doubles here (Vulkan devices need not enable 64-bit floats): the distance in uint, the step as float
+        const uint z0 = pu(p, 44u), z1 = pu(p, 45u), d = z1 >= z0 ? z1 - z0 : z0 - z1, o = min(uint(float(d) * t), d);
+        z = z1 >= z0 ? z0 + o : z0 - o;
+    }
+    const float f0 = float(pu(p, 23u) & 0xFFu), f1 = float((pu(p, 23u) >> 8) & 0xFFu);
+    fog = uint(clamp(f0 + (f1 - f0) * t, 0.0, 255.0));
+}
+void drawPrim(uint p, int x, int y)
+{
+    uint kind = pu(p, 0u), s = pu(p, 1u);
+    uvec4 lc = uvec4(0u); uint lz = 0u, lf = 0u;
+    if (kind == 3u) { bool on; const float t = lineT(p, x, y, on); if (!on) return; lineColor(p, s, t, lc, lz, lf); }
+    if (kind == 0u) drawTriangle(p, s, x, y);
+    else if (SSK == 1u) {
+        if (kind == 1u) drawSprite(p, s, x, y);
+        else if (kind == 3u) writePixel(s, x, y, lz, lc, lf);
+        else writePixel(s, x, y, pu(p, 44u), unpackC(pu(p, 20u)), pu(p, 23u) & 0xFFu);
+    } else {
+        // sprites and single pixels cover every sample alike. Their samples only differ where they read
+        // anti-aliased memory: the texture (checked by fetching it for the last sample) or the destination.
+        PixLoc L; if (!locatePixel(s, x, y, L)) return;
+        bool zExp; const bool fbExp = locExpanded(s, L, zExp);
+        const bool dest = (fbExp && readsDest(s)) || (zExp && ((S(s, 11u) >> 17) & 3u) >= 2u);
+        uvec4 c; uint z, fog; bool texExp = false;
+#ifdef HIRES
+        if (kind == 1u) {   // sprites: every sub-pixel samples the texture at its own position
+            g_forceExpand = true;
+            NO_UNROLL for (uint k = SSK - 1u; k >= 1u; --k) { g_plane = k; g_readExpanded = false; spriteColorAt(p, s, x, y, samplePos(k), c, z, fog); writePixelL(s, L, z, c, fog); }
+            g_forceExpand = false; g_plane = 0u; g_readExpanded = false;
+            spriteColor(p, s, x, y, c, z, fog); writePixelL(s, L, z, c, fog);
+            return;
+        }
+#endif
+        if (kind == 1u) { g_plane = SSK - 1u; g_readExpanded = false; spriteColor(p, s, x, y, c, z, fog); texExp = g_readExpanded; }
+        else if (kind == 3u) { c = lc; z = lz; fog = lf; }
+        else { c = unpackC(pu(p, 20u)); z = pu(p, 44u); fog = pu(p, 23u) & 0xFFu; }
+        if (!texExp && !dest) {   // all samples alike: sample 0 only, the word becomes plain
+            g_plane = 0u; g_collapse = fbExp || zExp;
+            writePixelL(s, L, z, c, fog);
+            g_collapse = false;
+        } else {
+            for (uint k = SSK - 1u; k >= 1u; --k) {
+                g_plane = k;
+                uvec4 ck = c;
+                if (texExp && k != SSK - 1u) spriteColor(p, s, x, y, ck, z, fog);
+                g_readExpanded = texExp;
+                writePixelL(s, L, z, ck, fog);
+            }
+            g_plane = 0u; g_readExpanded = false;
+            if (texExp) spriteColor(p, s, x, y, c, z, fog);
+            writePixelL(s, L, z, c, fog);
+        }
+    }
+}
+
+#ifndef HW_FRAG   // hybrid renderer: the hardware fragment shader (gs_hw_frag.glsl) uses everything above, not the compute entry
+#ifdef COMPACT
+// 13 Dec (GPU load study j4300/j4305 at 3x: the sub-pixels are half of the work, and a small triangle keeps most lanes of a
+// subgroup idle while one lane shades its 9 sub-pixels one after the other): the covered sub-pixels of all lanes are
+// numbered and shaded by all lanes together (results in shared memory), then each lane writes its own pixel's samples in
+// the usual order (last sub-pixel first, sample 0 last), so memory sees exactly the writes of drawTriangle.
+shared uvec2 sh_res[256 * (SSK - 1u)];
+void drawTriangleC(uint p, uint s, int x, int y, bool inBox)
+{
+    const float wi = pf(p, 12u) * pf(p, 13u);
+    const float fx0 = pf(p, 6u), fy0 = pf(p, 7u), fx1 = pf(p, 8u), fy1 = pf(p, 9u), fx2 = pf(p, 10u), fy2 = pf(p, 11u);
+    const vec2 g0 = vec2(fy1 - fy2, fx2 - fx1) * wi, g1 = vec2(fy2 - fy0, fx0 - fx2) * wi, g2 = -(g0 + g1);
+    const float m0 = 0.5 * (abs(g0.x) + abs(g0.y)), m1 = 0.5 * (abs(g1.x) + abs(g1.y)), m2 = 0.5 * (abs(g2.x) + abs(g2.y));
+    const float d0 = float(pd(p, 14u) - pd(p, 18u)), d1 = float(pd(p, 16u) - pd(p, 18u));
+    float w0 = 0.0, w1 = 0.0, w2 = 0.0; bool c0 = false, act = false; uint cov = 0u, zc = 0u;
+    PixLoc L; L.fba = 0u; L.fsh = 0u; L.fsz = 0u; L.zba = 0u; L.zsh = 0u; L.zsz = 0u;
+    g_plane = 0u;
+    if (inBox)
+    {
+        c0 = baryAt(p, float(x) + 0.5, float(y) + 0.5, w0, w1, w2);
+        const bool inner = c0 && w0 - m0 > 1.0e-4 && w1 - m1 > 1.0e-4 && w2 - m2 > 1.0e-4;
+        if ((c0 || !(w0 + m0 < -1.0e-4 || w1 + m1 < -1.0e-4 || w2 + m2 < -1.0e-4)) && locatePixel(s, x, y, L))
+        {
+            act = true; zc = zAt(p, w0, w1, w2);
+            for (uint k = 1u; k < SSK; ++k)
+            {
+                float v0, v1, v2;
+                if (baryAt(p, float(x) + samplePos(k).x, float(y) + samplePos(k).y, v0, v1, v2) || inner) cov |= 1u << k;
+            }
+        }
+    }
+    if (S(s, 40u) != 0u || (S(s, 41u) & 1u) != 0u) { g_g0 = g0; g_g1 = g1; g_g2 = g2; }
+    const uint n = bitCount(cov), off = subgroupExclusiveAdd(n), tot = subgroupAdd(n);
+    const uint sgBase = gl_SubgroupID * gl_SubgroupSize, me = gl_LocalInvocationIndex;
+    const int tx0 = x - int(gl_LocalInvocationID.x), ty0 = y - int(gl_LocalInvocationID.y);
+    g_forceExpand = true;
+    subgroupMemoryBarrierShared(); subgroupBarrier();
+    for (uint b = 0u; b < tot; b += gl_SubgroupSize)
+    {
+        const uint t = b + gl_SubgroupInvocationID;
+        uint lo = 0u;   // owner = last lane whose first item <= t (offsets never decrease)
+        for (uint step = gl_SubgroupSize >> 1; step > 0u; step >>= 1)
+        {
+            const uint o = subgroupShuffle(off, min(lo + step, gl_SubgroupSize - 1u));
+            if (lo + step < gl_SubgroupSize && o <= t) lo += step;
+        }
+        const uint ocov = subgroupShuffle(cov, lo), ooff = subgroupShuffle(off, lo), ozc = subgroupShuffle(zc, lo);
+        const float ow0 = subgroupShuffle(w0, lo), ow1 = subgroupShuffle(w1, lo);
+        PixLoc Lz; Lz.fba = 0u; Lz.fsh = 0u; Lz.fsz = 0u;
+        Lz.zba = subgroupShuffle(L.zba, lo); Lz.zsh = subgroupShuffle(L.zsh, lo); Lz.zsz = subgroupShuffle(L.zsz, lo);
+        if (t < tot)
+        {
+            uint m = ocov; for (uint q = t - ooff; q > 0u; --q) m &= m - 1u;
+            const uint k = uint(findLSB(m)), li = sgBase + lo;
+            const int ox = tx0 + int(li % 16u), oy = ty0 + int(li / 16u);
+            float v0, v1, v2; baryAt(p, float(ox) + samplePos(k).x, float(oy) + samplePos(k).y, v0, v1, v2);
+            g_plane = k;
+#ifdef TS2_ZEXAKT
+            const uint zk = zAt(p, v0, v1, v2);
+#else
+            const float r = floor(d0 * (v0 - ow0) + d1 * (v1 - ow1) + 0.5);
+            const uint zk = r >= 0.0 ? ozc + uint(min(r, float(0xFFFFFFFFu - ozc))) : ozc - uint(min(-r, float(ozc)));
+#endif
+            const uint slot = li * (SSK - 1u) + (k - 1u);
+            if (zEarlyFail(s, Lz, zk)) sh_res[slot] = uvec2(0u);
+            else
+            {
+                g_readExpanded = false; uvec4 ck; uint fk;
+                shadeTriangle(p, s, v0, v1, v2, ck, fk);
+                sh_res[slot] = uvec2(ck.r | (ck.g << 8) | (ck.b << 16) | (ck.a << 24), (fk & 0xFFu) | 0x100u | (g_readExpanded ? 0x200u : 0u));
+            }
+        }
+    }
+    subgroupMemoryBarrierShared(); subgroupBarrier();
+    if (act)
+    {
+        for (uint k = SSK - 1u; k >= 1u; --k)
+        {
+            if ((cov & (1u << k)) == 0u) continue;
+            const uvec2 rs = sh_res[me * (SSK - 1u) + (k - 1u)];
+            if ((rs.y & 0x100u) == 0u) continue;
+            float v0, v1, v2; baryAt(p, float(x) + samplePos(k).x, float(y) + samplePos(k).y, v0, v1, v2);
+#ifdef TS2_ZEXAKT
+            const uint zk = zAt(p, v0, v1, v2);
+#else
+            const float r = floor(d0 * (v0 - w0) + d1 * (v1 - w1) + 0.5);
+            const uint zk = r >= 0.0 ? zc + uint(min(r, float(0xFFFFFFFFu - zc))) : zc - uint(min(-r, float(zc)));
+#endif
+            g_plane = k; g_readExpanded = (rs.y & 0x200u) != 0u;
+            writePixelL(s, L, zk, unpackC(rs.x), rs.y & 0xFFu);
+        }
+        g_forceExpand = false; g_plane = 0u; g_readExpanded = false;
+        if (c0 && !zEarlyFail(s, L, zc)) { g_readExpanded = false; uvec4 c; uint fog; shadeTriangle(p, s, w0, w1, w2, c, fog); writePixelL(s, L, zc, c, fog); }
+    }
+    g_forceExpand = false; g_plane = 0u; g_readExpanded = false;
+}
+#endif
+shared uint sh_p[256];
+shared ivec4 sh_box[256];
+void main()
+{
+#if defined(ABLATE) && (ABLATE == 12 || ABLATE == 13)
+    return;   // research: dispatch only (no list walking, no drawing)
+#endif
+    uvec4 t = tiles[gl_WorkGroupID.x];
+    int x = int(t.x * 16u + gl_LocalInvocationID.x), y = int(t.y * 16u + gl_LocalInvocationID.y);
+    // 13 Dec (GPU load study j4292: walking the lists without drawing = 77 % of the GPU work at 1x): the tile's list is
+    // read 256 entries at a time by all threads together into shared memory (one memory round trip instead of one per
+    // primitive and pixel), then walked from there. Same order, same result.
+    for (uint base = 0u; base < t.w; base += 256u) {
+    const uint cnt = min(256u, t.w - base), li = gl_LocalInvocationIndex;
+    barrier();
+    if (li < cnt) { const uint q = plist[t.z + base + li]; sh_p[li] = q; sh_box[li] = ivec4(pi(q, 2u), pi(q, 3u), pi(q, 4u), pi(q, 5u)); }
+    barrier();
+    for (uint j = 0u; j < cnt; ++j) {
+        uint p = sh_p[j]; const ivec4 bb = sh_box[j];
+#ifdef COMPACT
+        if (pu(p, 0u) == 0u) { drawTriangleC(p, pu(p, 1u), x, y, !(x < bb.x || x > bb.z || y < bb.y || y > bb.w)); continue; }   // every lane takes part
+#endif
+        if (x < bb.x || x > bb.z || y < bb.y || y > bb.w) continue;
+#if defined(ABLATE) && ABLATE == 11
+        continue;   // research: only walking the lists
+#endif
+        drawPrim(p, x, y);
+    }
+    }
+}
+
+#endif   // HW_FRAG
