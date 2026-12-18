@@ -1,6 +1,7 @@
 #pragma once
 // TS2 own renderer: GPU GS (compute shaders, OpenGL 4.5). Shared by the runtime (GSGpuBackend) and the replay tool
 // (tools/ts2gs). Exact port of GSCpuBackend; checked bit for bit against it (tools/ts2gs/ts2gs_replay --cpu / --check).
+#include <deque>
 #include <list>
 #include "runtime/gs/gs_types.h"
 #include <algorithm>
@@ -89,7 +90,7 @@ TS2GS_GL_HW(TS2GS_DECL)
     X(void, glCreateMemoryObjectsEXT, (GLsizei, GLuint *)) X(void, glMemoryObjectParameterivEXT, (GLuint, GLenum, const GLint *)) \
     X(void, glImportMemoryFdEXT, (GLuint, GLuint64, GLenum, GLint)) X(void, glNamedBufferStorageMemEXT, (GLuint, GLsizeiptr, GLuint, GLuint64)) \
     X(void, glGetUnsignedBytei_vEXT, (GLenum, GLuint, GLubyte *)) X(void, glDeleteMemoryObjectsEXT, (GLsizei, const GLuint *)) X(void, glDeleteBuffers, (GLsizei, const GLuint *)) \
-    X(void *, glMapNamedBufferRange, (GLuint, GLintptr, GLsizeiptr, GLbitfield))
+    X(void *, glMapNamedBufferRange, (GLuint, GLintptr, GLsizeiptr, GLbitfield)) X(void, glBindBufferRange, (GLenum, GLuint, GLuint, GLintptr, GLsizeiptr))
 TS2GS_GL_EXT(TS2GS_DECL)
 #undef TS2GS_DECL
 // the bridge's shared picture slots (set by gs_frontend from the bridge library, newer bridges only)
@@ -487,7 +488,7 @@ public:
             {
                 // 18 Dec 2026: early-Z is the default (Deck 2x worst fps +28 %, in-game pictures checked); TS2_GS_HWZ=0 = exact double depth per fragment, 1 = float fma
             static const std::string hwz = [] { const char *e = std::getenv("TS2_GS_HWZ"); const char k = e && *e ? *e : '2'; return (k == '1' || k == '2') ? std::string("#define HWZ ") + k + "\n" : std::string(); }();   // 18 Dec: depth mode, see gs_hw_frag.glsl
-                hwDraw = makeGfxProgram(hwz + readFile(dir + "/gs_hw_vert.glsl"), common + "\n#define HW_FRAG\n" + hwz + (hwTexOn() ? "#define HW_TEX\n" : "") + (std::getenv("TS2_GS_HWABL") ? "#define HWABL " + std::string(std::getenv("TS2_GS_HWABL")) + "\n" : std::string()) + readFile(dir + "/gs_raster.comp") + "\n" + readFile(dir + "/gs_hw_frag.glsl"), "gs_hw_draw");
+                hwDraw = makeGfxProgram(hwz + readFile(dir + "/gs_hw_vert.glsl"), common + "\n#define HW_FRAG\n" + hwz + (hwTexOn() ? (hwAnisoOn() ? "#define HW_TEX\n#define HW_ANISO\n" : "#define HW_TEX\n") : "") + (std::getenv("TS2_GS_HWABL") ? "#define HWABL " + std::string(std::getenv("TS2_GS_HWABL")) + "\n" : std::string()) + readFile(dir + "/gs_raster.comp") + "\n" + readFile(dir + "/gs_hw_frag.glsl"), "gs_hw_draw");
                 // 17 Dec: anti-aliasing setting = real multisampling of the hardware targets (edges smoothed by the GPU, the
                 // pixel shaded once): 4 or 8 samples, when the driver can read/write multisampled images. TS2_GS_HWMSAA=0/4/8.
                 {
@@ -542,7 +543,9 @@ public:
         bindAll();
         return true;
     }
-    void bindAll() { if (vk) return; for (int i = 0; i < 17; ++i) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, bufs[i]); boundRef() = this; }
+    void bindAll() { if (vk) return; for (int i = 0; i < 17; ++i) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, bufs[i]);
+                     for (int k = 0; k < 2; ++k) if (m_stream[k].curLen) glBindBufferRange(GL_SHADER_STORAGE_BUFFER, GLuint(2 + k), m_stream[k].buf, GLintptr(m_stream[k].curOff), GLsizeiptr(m_stream[k].curLen));
+                     boundRef() = this; }
     static GpuGs *&boundRef() { static GpuGs *b = nullptr; return b; }
     void bindMine() { if (boundRef() != this) bindAll(); }   // several renderers in one context (in-between frames)
     void setVram(const uint8_t *v) { if (vk) vk->sub(bufs[0], 0, 4u << 20, v); else glNamedBufferSubData(bufs[0], 0, 4u << 20, v); }
@@ -956,13 +959,16 @@ public:
     // hardware bilinear/trilinear/anisotropic filtering instead of 4-16 buffer reads per sample. GPU-to-GPU copy out of the
     // decTex buffer (pixel unpack), made once per copy (key: decTex epoch + place, immutable until the pool starts over).
     // TS2_GS_HWTEX=0 off (then the shader reads the buffer as before).
+    static bool hwAnisoOn() { static const bool on = [] { const char *e = std::getenv("TS2_GS_HWANISO"); return !(e && *e == '0'); }(); return on; }
     static bool hwTexOn() { static const bool on = [] { const char *e = std::getenv("TS2_GS_HWTEX"); return !(e && *e == '0'); }(); return on; }
     std::unordered_map<uint64_t, GLuint> m_hwTex; uint32_t m_hwTexEpoch = 0; uint64_t hwTexMade = 0, hwTexRuns = 0;
     GLuint hwTexFor(const uint32_t *sw)
     {
         if (!hwTexOn() || !glTextureSubImage2D || !glBindBuffer) return 0;
         const uint32_t w39 = sw[39]; if (!w39) return 0;
-        const uint32_t clo = sw[26], wu = clo & 3u, wv = (clo >> 2) & 3u; if (wu >= 2u || wv >= 2u) return 0;
+        // 18 Dec 2026: region clamp (mode 2) gets a GPU texture too, the shader clamps the coordinate (TS2_GS_HWREGCLAMP=0 = old: buffer reads)
+        static const bool regClamp = [] { const char *e = std::getenv("TS2_GS_HWREGCLAMP"); return !(e && *e == '0'); }();
+        const uint32_t clo = sw[26], wu = clo & 3u, wv = (clo >> 2) & 3u; if (wu >= (regClamp ? 3u : 2u) || wv >= (regClamp ? 3u : 2u)) return 0;
         if (m_hwTexEpoch != m_dtcEpoch)
         {   // the pool started over: every place now holds something else
             for (auto &e : m_hwTex) glDeleteTextures(1, &e.second);
@@ -999,7 +1005,7 @@ public:
         glTextureParameteri(t, 0x2803 /* WRAP_T */, ((clo >> 2) & 3u) == 0u ? 0x2901 : 0x812F);
         glTextureParameteri(t, 0x2800 /* MAG */, 0x2601 /* LINEAR */);
         glTextureParameteri(t, 0x2801 /* MIN */, levels == 0u ? 0x2601 : ((m >> 7) & 1u) ? 0x2703 /* LINEAR_MIPMAP_LINEAR */ : 0x2701 /* LINEAR_MIPMAP_NEAREST */);
-        glTextureParameterf(t, 0x84FE /* MAX_ANISOTROPY */, 1.0f);   // the taps along the footprint are done in the shader (same rule as the buffer path)
+        glTextureParameterf(t, 0x84FE /* MAX_ANISOTROPY */, hwAnisoOn() ? float(1u << ((m >> 4) & 7u)) : 1.0f);   // 18 Dec: the GPU's own anisotropic filter (TS2_GS_HWANISO=0: taps in the shader)
         glBindTextureUnit(0, t);
     }
     HwRt &hwTarget(const HwGl &g, uint32_t W, uint32_t H)
@@ -2515,7 +2521,49 @@ private:
 
     void upload(int b, const std::vector<uint32_t> &v)
     {
+        if ((b == 2 || b == 3) && !v.empty() && streamUpload(b, v.data(), v.size() * 4u)) return;
         bData(b, std::max<size_t>(16, v.size() * 4), v.empty() ? nullptr : v.data());
+        if ((b == 2 || b == 3) && !vk && m_stream[b - 2].curLen) { m_stream[b - 2].curLen = 0; glBindBufferBase(GL_SHADER_STORAGE_BUFFER, GLuint(b), bufs[b]); }
+    }
+    // 18 Dec 2026 (profile in a match: the renderer thread spent 54 %% of its time in libc, copies and allocation; every pass gave the
+    // primitive and state lists new buffer storage through glNamedBufferData, so the driver allocated and copied each time): primitives
+    // and states go into a persistently mapped ring instead (the stream buffer scheme of PCSX2's GL renderer), one memcpy, bound by
+    // range. A fence after each pass keeps the GPU's part from being overwritten. TS2_GS_STREAM=0 = old way.
+    struct StreamRing { GLuint buf = 0; uint8_t *map = nullptr; size_t cap = 0, off = 0; struct F { GLsync s; size_t lo, hi; }; std::deque<F> fences; size_t pendLo = 0, pendHi = 0, curOff = 0, curLen = 0; bool pend = false, dead = false; };
+    StreamRing m_stream[2];
+    uint64_t streamWaits = 0, streamBytes = 0;
+    bool streamUpload(int b, const void *d, size_t n)
+    {
+        static const bool on = [] { const char *e = std::getenv("TS2_GS_STREAM"); return !(e && *e == '0'); }();
+        if (!on || vk || !glMapNamedBufferRange || !glBindBufferRange) return false;
+        StreamRing &r = m_stream[b - 2];
+        if (r.dead) return false;
+        if (!r.buf)
+        {
+            r.cap = b == 2 ? (size_t(48) << 20) : (size_t(8) << 20);
+            glCreateBuffers(1, &r.buf);
+            const GLbitfield fl = 0x0002 /* MAP_WRITE */ | 0x0040 /* PERSISTENT */ | 0x0080 /* COHERENT */;
+            glNamedBufferStorage(r.buf, GLsizeiptr(r.cap), nullptr, fl);
+            r.map = static_cast<uint8_t *>(glMapNamedBufferRange(r.buf, 0, GLsizeiptr(r.cap), fl));
+            std::fprintf(stderr, "[ts2gs] stream ring %d: %zu MB %s\n", b, r.cap >> 20, r.map ? "on" : "failed, old way");
+            if (!r.map) { r.dead = true; return false; }
+        }
+        if (n > r.cap / 4u) return false;
+        if (r.pend) { r.fences.push_back({glFenceSync(0x9117 /* GPU_COMMANDS_COMPLETE */, 0), r.pendLo, r.pendHi}); r.pend = false; }   // the previous pass is queued now
+        size_t off = (r.off + 255u) & ~size_t(255);
+        if (off + n > r.cap) off = 0;
+        while (!r.fences.empty() && r.fences.front().lo < off + n && off < r.fences.front().hi)
+        {
+            GLenum st = glClientWaitSync(r.fences.front().s, 0x1u, 0ull);
+            if (st == 0x911B /* TIMEOUT */) { ++streamWaits; st = glClientWaitSync(r.fences.front().s, 0x1u, 1000000000ull); }
+            glDeleteSync(r.fences.front().s); r.fences.pop_front();
+        }
+        while (r.fences.size() > 256u) { glDeleteSync(r.fences.front().s); r.fences.pop_front(); }   // (never reached normally: a whole ring of passes is older)
+        std::memcpy(r.map + off, d, n);
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, GLuint(b), r.buf, GLintptr(off), GLsizeiptr(n));
+        r.curOff = off; r.curLen = n;   // bindAll binds this range again (another renderer in the context rebinds its own)
+        r.pendLo = off; r.pendHi = off + n; r.pend = true; r.off = off + n; streamBytes += n;
+        return true;
     }
     void pixel(const GSDrawState &st, int x, int y, uint32_t z, uint32_t rgba, uint8_t fog)
     {

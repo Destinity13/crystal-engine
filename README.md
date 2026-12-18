@@ -37,6 +37,8 @@ Most PS2 recomps borrow an emulator's GS for that. It works, but it's a black bo
 
 > **18 Dec 2026** · full details, misses included: [Engineering log](docs/ENGINEERING_LOG.md)
 
+<img src="docs/img/gpu-draw-4x.svg" width="100%" alt="GPU drawing time at 4x, step by step">
+
 <img src="docs/img/scoreboard-2026-12-18.svg" width="100%" alt="Engineering log 17-18 Dec 2026: wins, misses, open bugs">
 
 **Early-Z** (`TS2_GS_HWZ=2`): depth now comes from the vertex stage instead of the fragment shader, so the GPU drops hidden pixels before shading them. On the Steam Deck at 2x the worst moments go from **31.5 to 40.3 fps (+28 %)** and the seconds below 58 fps drop by **82 %**.

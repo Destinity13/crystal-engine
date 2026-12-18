@@ -199,8 +199,20 @@ uint sampleHi(uint s, float texUf, float texVf, uint clo, uint chi, uint wu, uin
 #ifdef HW_TEX
     if (u_hwTex != 0u)
     {
-        const vec2 sz = vec2(float(RW), float(RH)), uv = vec2(x, y) / sz;
+        // 18 Dec 2026 (j4933: the copy path without a GPU texture was 42 %% of the drawing time at 4x; those were the textures with
+        // region clamp, PS2 wrap mode 2, which had no GPU texture): region clamp is done here on the coordinate (the same range
+        // lvWrap keeps the texels in), the GPU texture itself clamps to its edge.
+        float xr = x, yr = y;
+        if (wu == 2u) xr = clamp(xr, float(mm.x * F) + 0.5, float((mm.y + 1u) * F) - 0.5);
+        if (wv == 2u) yr = clamp(yr, float(mm.z * F) + 0.5, float((mm.w + 1u) * F) - 0.5);
+        const vec2 sz = vec2(float(RW), float(RH)), uv = vec2(xr, yr) / sz;
         if (levels == 0u || !g_grad) c = textureLod(u_tex, uv, 0.0);
+#ifdef HW_ANISO
+        // 18 Dec 2026 (4x: texture reads 70 %% of the drawing time, the taps below up to 8 hardware reads per pixel): the GPU's own
+        // anisotropic filter (sampler MAX_ANISOTROPY = the game's setting) from the same footprint, one instruction, like PCSX2.
+        // Gradients halved = the one-level sharper bias of the tap rule (TS2_LODBIAS 1.0). TS2_GS_HWANISO=0 = the taps.
+        else c = textureGrad(u_tex, uv, g_dx * float(F) / sz * 0.5, g_dy * float(F) / sz * 0.5);
+#else
         else
         {   // 17 Dec (full test: rock wall 4 % softer with the GPU's own level choice): the same level and taps as the buffer
             // path below, each tap one hardware-filtered read (bilinear, trilinear between two levels when wanted)
@@ -217,9 +229,13 @@ uint sampleHi(uint s, float texUf, float texVf, uint clo, uint chi, uint wu, uin
                 c /= float(N);
             }
         }
+#endif
         const uvec4 o = uvec4(clamp(c * 255.0 + 0.5, 0.0, 255.0));
         return o.x | (o.y << 8) | (o.z << 16) | (o.w << 24);
     }
+#endif
+#if defined(HW_FRAG) && defined(HWABL) && HWABL == 6
+    return 0xFF808080u;   // research: copy path without a GPU texture (buffer reads) off
 #endif
     if (levels == 0u || !g_grad) c = lvBilinear(base, RW, RH, F, 0u, x, y, tw, th, wu, wv, mm);
     else
@@ -371,6 +387,9 @@ uint sampleTextureFast(uint s, float ss, float tt, float q, uint u, uint v)
     if (S(s, 39u) != 0u && texLinear(s) && (S(s, 31u) & 0x100u) == 0u)
     {
         const uint clo = S(s, 26u), chi = S(s, 27u), wu = clo & 3u, wv = (clo >> 2) & 3u;
+#if defined(HW_FRAG) && defined(HWABL) && HWABL == 3
+        if (wu != 3u && wv != 3u) return 0xFF808080u;   // research: the texture-quality copy path off
+#endif
         if (wu != 3u && wv != 3u) return sampleHi(s, texUf, texVf, clo, chi, wu, wv);
     }
     // 12 Dec 2026: a primitive that redraws the frame onto itself 1:1 (ts2gs_core.h "one") reads its own sample (no
@@ -386,6 +405,9 @@ uint sampleTextureFast(uint s, float ss, float tt, float q, uint u, uint v)
     // (word 36) never hold samples of their own and keep the plain path. TS2_RTGRID_ALT (shader define) = old way.
     if (S(s, 36u) == 0u)
     {
+#if defined(HW_FRAG) && defined(HWABL) && HWABL == 4
+        return 0xFF808080u;   // research: textures the game drew itself (render-target grid) off
+#endif
         const float N = float(HIRES);
         const uint keep = g_plane;
         #define RTG(hx, hy) rtGridTexel(s, hx, hy)
@@ -406,6 +428,9 @@ uint sampleTextureFast(uint s, float ss, float tt, float q, uint u, uint v)
         const uvec4 r = uvec4(clamp(mix(mix(a00, a10, gx), mix(a01, a11, gx), gy) + 0.5, 0.0, 255.0));
         return r.x | (r.y << 8) | (r.z << 16) | (r.w << 24);
     }
+#endif
+#if defined(HW_FRAG) && defined(HWABL) && HWABL == 5
+    return 0xFF808080u;   // research: plain decoded copy path off
 #endif
     if (!texLinear(s)) return samplePointD(s, int(texUf), int(texVf));
     const float su = texUf - 0.5, sv = texVf - 0.5;

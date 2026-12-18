@@ -16,6 +16,40 @@ How to read this log: each entry says what was tried, how it was measured and wh
 
 ## 18 Dec 2026
 
+### ✅ GPU textures for region-clamp sampling (`TS2_GS_HWREGCLAMP=1`, default)
+
+**Problem.** At 4x, 70 % of the GPU drawing time went into texture reads (with texture reads switched off for research, drawing time fell from 26,200 to 7,870 ms). Most of those reads did not use a real GPU texture. They went through the hand-written path that reads decoded texels from a buffer, which skips the texture units and their cache. Textures in GS "region clamp" mode (wrap mode 2) were always sent down that path.
+
+**Change.** Region clamp is a clamp to a texel box, so the shader can clamp the coordinate to that box and then sample a normal GPU texture. The ones using mode 2 now take the texture path. Texture runs served from GPU textures went from 209,000 to 400,000 over the same route.
+
+**Measured.** PC, deathmatch at 4x, GPU timer queries summed over the same 120 s route:
+
+| | Draw time | Change |
+|---|---|---|
+| Before | 26,200 ms | |
+| Region clamp, run 1 | 20,567 ms | **-21.5 %** |
+| Region clamp, run 2 | 20,649 ms | **-21.2 %** |
+
+<img src="img/gpu-draw-4x.svg" width="100%" alt="GPU drawing time at 4x, step by step">
+
+**Checked.** In-match pictures at 4x side by side: wall textures, weapons, radar and HUD look the same, no seams or edge lines.
+
+**What is left.** With the region-clamp textures on GPU, switching off the remaining hand-read path saves only 1 %. Real GPU-texture reads are 32 % of drawing time. The other ~68 % is fixed cost per pixel and does not shrink when shading is switched off, so the next target is render-target bandwidth: today every pixel writes 64-bit colour (RGBA16F, needed for PS2 alpha up to 2.0) plus a 32-bit depth copy.
+
+### ❌ Hardware anisotropic filtering (`TS2_GS_HWANISO`): no gain
+
+Replacing the shader's own anisotropic tap loop with the GPU's built-in anisotropic sampling measured 25,944 ms against 26,200 ms, which is inside run-to-run noise. Most texture reads were not on GPU textures yet, so this change barely ran. It stays on (same picture, simpler shader) and gets measured again now that most reads are on GPU textures.
+
+### ✅ Streaming upload ring (`TS2_GS_STREAM=1`, default)
+
+Primitive and state uploads now go into a persistently mapped 48 MB + 8 MB ring with one fence per pass, instead of re-specifying a buffer each flush. GS-thread work per 1,000 primitives: 0.271 to 0.239 ms (**-12 %**), flush time **-24 %**.
+
+### 📊 GPU load at 4x vs PCSX2
+
+<img src="img/gpu-vs-pcsx2-4x.svg" width="100%" alt="GPU load at 4x: Crystal Engine vs PCSX2">
+
+Two days ago our renderer kept the GPU 51 % busy at 4x, PCSX2's hardware renderer 2.5 %. After early-Z and the buffer fixes it is 18 %. That is a 7x gap, down from 20x, and closing it is the main GPU goal.
+
 ### ✅ Early-Z on the hardware path (`TS2_GS_HWZ=2`)
 
 **Problem.** The fragment shader wrote `gl_FragDepth` for every pixel, and it computed that depth in double precision. Writing depth in the fragment shader switches off the GPU's early depth test, so every hidden pixel was still fully shaded. Doubles run at 1/16 speed on the Steam Deck's GPU and at 1/64 on consumer RTX 30 cards.
