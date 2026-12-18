@@ -489,7 +489,7 @@ public:
             {
                 // 18 Dec 2026: early-Z is the default (Deck 2x worst fps +28 %, in-game pictures checked); TS2_GS_HWZ=0 = exact double depth per fragment, 1 = float fma
             static const std::string hwz = [] { const char *e = std::getenv("TS2_GS_HWZ"); const char k = e && *e ? *e : '2'; return (k == '1' || k == '2') ? std::string("#define HWZ ") + k + "\n" : std::string(); }();   // 18 Dec: depth mode, see gs_hw_frag.glsl
-                hwDraw = makeGfxProgram(hwz + readFile(dir + "/gs_hw_vert.glsl"), common + "\n#define HW_FRAG\n" + hwz + (hwZcopyOn() ? "" : "#define HW_NOZC\n") + (hwTexOn() ? (hwAnisoOn() ? "#define HW_TEX\n#define HW_ANISO\n" : "#define HW_TEX\n") : "") + (std::getenv("TS2_GS_HWABL") ? "#define HWABL " + std::string(std::getenv("TS2_GS_HWABL")) + "\n" : std::string()) + readFile(dir + "/gs_raster.comp") + "\n" + readFile(dir + "/gs_hw_frag.glsl"), "gs_hw_draw");
+                hwDraw = makeGfxProgram(hwz + readFile(dir + "/gs_hw_vert.glsl"), common + "\n#define HW_FRAG\n#define HW_FBFETCH\n" + hwz + (hwZcopyOn() ? "" : "#define HW_NOZC\n") + (hwTexOn() ? (hwAnisoOn() ? "#define HW_TEX\n#define HW_ANISO\n" : "#define HW_TEX\n") : "") + (std::getenv("TS2_GS_HWABL") ? "#define HWABL " + std::string(std::getenv("TS2_GS_HWABL")) + "\n" : std::string()) + readFile(dir + "/gs_raster.comp") + "\n" + readFile(dir + "/gs_hw_frag.glsl"), "gs_hw_draw");
                 // 17 Dec: anti-aliasing setting = real multisampling of the hardware targets (edges smoothed by the GPU, the
                 // pixel shaded once): 4 or 8 samples, when the driver can read/write multisampled images. TS2_GS_HWMSAA=0/4/8.
                 {

@@ -16,6 +16,21 @@ How to read this log: each entry says what was tried, how it was measured and wh
 
 ## 18 Dec 2026
 
+### 🆚 Where we stand against the emulator (Steam Deck)
+
+Same build, same deathmatch at 2x, our renderer against the PCSX2 GS that the port still carries as a hidden fallback (job 0116):
+
+| | PCSX2 GS | Crystal Engine | |
+|---|---|---|---|
+| Average fps | 62.1 | **64.8** | +4 % |
+| Lowest fps | 35.9 | **37.5** | +4 % |
+| GPU busy | **19.1 %** | 48.4 % | about 2.5x the work |
+| GPU power | **5.8 W** | 6.8 W | +17 % |
+
+<img src="img/vs-pcsx2-steam-deck.svg" width="100%" alt="Crystal Engine vs PCSX2 GS on the Steam Deck">
+
+On frame rate we are level with the emulator and slightly ahead, with our own renderer. On efficiency we are not there yet: the GPU works about 2.5 times as hard. The goal is half of PCSX2's GPU work, so this is the next big target. At 3x the PCSX2 GS capped itself at 2x, so there is no fair 3x comparison; ours runs a real 3x at 58.7 fps and 14.7 W.
+
 ### 🚀 Frame fetch: screen-effect strips drawn in hardware (`TS2_GS_HWFBFETCH=1`, default)
 
 **Problem.** TS2 draws its screen effects as thin strips over the finished frame, and every strip reads exactly the pixel it is about to write. A GPU cannot normally sample the image it renders into, so each strip was cut out of the hardware pass ("split pass"): stop, write the target back to GS memory, draw the strip on the compute path, load the result back, go on. Tens of thousands of times per match. On the Steam Deck this was the real brake at 3x.

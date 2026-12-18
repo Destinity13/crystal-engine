@@ -444,14 +444,14 @@ uint sampleTextureFast(uint s, float ss, float tt, float q, uint u, uint v)
     return c.x | (c.y << 8) | (c.z << 16) | (c.w << 24);
 }
 
-#ifdef HW_FRAG
+#ifdef HW_FBFETCH   // OpenGL hardware path only (ts2gs_core.h defines it; not the Vulkan SPIR-V build)
 // 18 Dec 2026 night: screen-effect strips that read exactly their own pixel take it from the colour target (texture barrier, ts2gs_core.h)
 uniform uint u_fbRead;
 layout(binding = 2) uniform sampler2D u_fb;
 #endif
 uint sampleTexture(uint s, float ss, float tt, float q, uint u, uint v)
 {
-#ifdef HW_FRAG
+#ifdef HW_FBFETCH
     if (u_fbRead != 0u)
     {
         const uvec4 t = uvec4(clamp(round(texelFetch(u_fb, ivec2(gl_FragCoord.xy), 0) * vec4(255.0, 255.0, 255.0, 128.0)), 0.0, 255.0));
