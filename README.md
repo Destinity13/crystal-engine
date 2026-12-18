@@ -10,7 +10,7 @@ The graphics heart of [Crystal Cut](https://github.com/Destinity13/TimeSplitters
 [![Ships in](https://img.shields.io/badge/ships%20in-Crystal%20Cut%201.6%20Beta%202c-e05d44?style=for-the-badge)](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.0-beta2c)
 [![Discord](https://img.shields.io/badge/Discord-join%20us-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/2pG9a8HNSh)
 
-[What it is](#what-it-is) · [Numbers](#numbers) · [How it works](#how-it-works) · [Inside the code](#inside-the-code) · [Roadmap](#roadmap) · [Credits](#credits)
+[What it is](#what-it-is) · [Latest](#latest) · [Numbers](#numbers) · [Engineering log](docs/ENGINEERING_LOG.md) · [How it works](#how-it-works) · [Inside the code](#inside-the-code) · [Roadmap](#roadmap) · [Credits](#credits)
 
 </div>
 
@@ -32,6 +32,20 @@ Most PS2 recomps borrow an emulator's GS for that. It works, but it's a black bo
 - **Not tied to an emulator.** No emulator code in the renderer. PCSX2 stays what it should be: the reference we check against.
 
 <img src="docs/img/faces-old-vs-new.jpg" width="100%" alt="Faces up close: first own renderer and Crystal Engine's hardware path">
+
+## Latest
+
+> **18 Dec 2026** · full details, misses included: [Engineering log](docs/ENGINEERING_LOG.md)
+
+<img src="docs/img/scoreboard-2026-12-18.svg" width="100%" alt="Engineering log 17-18 Dec 2026: wins, misses, open bugs">
+
+**Early-Z** (`TS2_GS_HWZ=2`): depth now comes from the vertex stage instead of the fragment shader, so the GPU drops hidden pixels before shading them. On the Steam Deck at 2x the worst moments go from **31.5 to 40.3 fps (+28 %)** and the seconds below 58 fps drop by **82 %**.
+
+<img src="docs/img/early-z-steam-deck.svg" width="100%" alt="Early-Z on the Steam Deck">
+
+**Next on the CPU side:** primitive setup is ~61 % of the renderer thread on the Deck, one GS download per frame another ~17 %.
+
+<img src="docs/img/gs-thread-steam-deck.svg" width="100%" alt="Renderer thread time per frame on the Steam Deck">
 
 ## Numbers
 
@@ -118,6 +132,10 @@ Every knob is an environment switch (`TS2_GS_*`), so every change can be measure
 - [x] shared depth buffers, sample-0 read-backs, direct display (sync time -27 to -29 %)
 - [x] picture ring one frame behind for real: renderer thread wait -100 %, CPU -26 %, Steam Deck at 60
 - [x] no double precision in shaders (Nvidia)
+- [x] early-Z on the hardware path: Steam Deck worst fps +28 % (switch, default after the full test)
+- [x] build and test on the Steam Deck with the package's own Zig toolchain
+- [ ] fix the black wedges and hard boxes in the sky (under investigation, see the log)
+- [ ] primitive setup and the per-frame GS download on the CPU side
 - [ ] zero copy on Windows (shared GPU memory through Win32 handles, like Linux already does)
 - [ ] self-reading effects (radar, screen effects) on the hardware path through texture copies
 - [ ] Vulkan version of the hardware path

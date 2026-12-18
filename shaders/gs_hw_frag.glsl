@@ -7,6 +7,15 @@ layout(location = 1) out float o_z;   // 17 Dec 2026: depth copy (R32F) for the 
 uniform float u_scale;    // N (real resolution factor)
 uniform uint u_atMode;    // 17 Dec: 0 alpha test as the GS (fail = keep nothing), 1 passing fragments only, 2 failing only
 uniform float u_zs;       // 2^-24 for 24-bit depth (exact in a float), 2^-32 for 32-bit
+// 18 Dec 2026 (Deck 2x: GPU busy 90 %, draw 8.4 ms per frame): TS2_GS_HWZ=2 takes the depth from the vertex stage (linear in screen
+// space like the GS, no perspective) and never writes gl_FragDepth, so the GPU tests depth before shading (early-Z) and covered
+// fragments cost nothing. TS2_GS_HWZ=1: per-fragment depth in float with fma instead of double (doubles: 1/16 speed on AMD, 1/64 on
+// RTX 30). 0 = exact double depth per fragment (as before).
+#if defined(HWZ) && HWZ == 2
+#define SETZ(v) o_z = gl_FragCoord.z
+#else
+#define SETZ(v) gl_FragDepth = (v); o_z = gl_FragDepth
+#endif
 void main()
 {
     const uint p = v_p, s = pu(p, 1u);
@@ -30,8 +39,7 @@ void main()
             c.rgb = (((uvec3(fog) * c.rgb) >> 8) + ((uvec3(inv) * fcol) >> 8)) & 0xFFu;
         }
         { const bool ap = alphaPass(S(s, 11u), c.a); if (u_atMode == 1u ? !ap : u_atMode == 2u ? ap : (!ap && ((S(s, 11u) >> 12) & 3u) == 0u)) discard; }
-        gl_FragDepth = float(z) * u_zs;
-        o_z = gl_FragDepth;
+        SETZ(float(z) * u_zs);
         o_col = vec4(vec3(c.rgb) / 255.0, float(c.a) / 128.0);
         return;
     }
@@ -45,13 +53,12 @@ void main()
             c.rgb = (((uvec3(fog) * c.rgb) >> 8) + ((uvec3(inv) * fcol) >> 8)) & 0xFFu;
         }
         { const bool ap = alphaPass(S(s, 11u), c.a); if (u_atMode == 1u ? !ap : u_atMode == 2u ? ap : (!ap && ((S(s, 11u) >> 12) & 3u) == 0u)) discard; }
-        gl_FragDepth = float(z) * u_zs;
-        o_z = gl_FragDepth;
+        SETZ(float(z) * u_zs);
         o_col = vec4(vec3(c.rgb) / 255.0, float(c.a) / 128.0);
         return;
     }
 #if defined(HWABL) && HWABL == 1
-    gl_FragDepth = float(pu(p, 44u)) * u_zs; o_z = gl_FragDepth; o_col = vec4(0.5, 0.5, 0.5, 1.0); return;   // research: no shading at all
+    SETZ(float(pu(p, 44u)) * u_zs); o_col = vec4(0.5, 0.5, 0.5, 1.0); return;   // research: no shading at all
 #endif
     float w0, w1, w2; baryAt(p, px, py, w0, w1, w2);
     {   // footprint gradients for mipmaps/anisotropic: the weights' change over one PS2 pixel (constant per triangle)
@@ -67,7 +74,6 @@ void main()
         c.rgb = (((uvec3(fog) * c.rgb) >> 8) + ((uvec3(inv) * fcol) >> 8)) & 0xFFu;
     }
     { const bool ap = alphaPass(S(s, 11u), c.a); if (u_atMode == 1u ? !ap : u_atMode == 2u ? ap : (!ap && ((S(s, 11u) >> 12) & 3u) == 0u)) discard; }   // alpha test
-    gl_FragDepth = float(zAt(p, w0, w1, w2)) * u_zs;
-    o_z = gl_FragDepth;
+    SETZ(float(zAt(p, w0, w1, w2)) * u_zs);
     o_col = vec4(vec3(c.rgb) / 255.0, float(c.a) / 128.0);   // GS alpha: 0x80 = 1.0 (blend factors use it unclamped on a float target)
 }

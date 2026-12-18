@@ -485,7 +485,8 @@ public:
         if (!vk && glCreateTextures && glNamedFramebufferDrawBuffers && glColorMaski && glEnablei)
             if (const char *e = std::getenv("TS2_GS_HWRT"); e && *e == '1')
             {
-                hwDraw = makeGfxProgram(readFile(dir + "/gs_hw_vert.glsl"), common + "\n#define HW_FRAG\n" + (hwTexOn() ? "#define HW_TEX\n" : "") + (std::getenv("TS2_GS_HWABL") ? "#define HWABL " + std::string(std::getenv("TS2_GS_HWABL")) + "\n" : std::string()) + readFile(dir + "/gs_raster.comp") + "\n" + readFile(dir + "/gs_hw_frag.glsl"), "gs_hw_draw");
+                static const std::string hwz = [] { const char *e = std::getenv("TS2_GS_HWZ"); return (e && (*e == '1' || *e == '2')) ? std::string("#define HWZ ") + e[0] + "\n" : std::string(); }();   // 18 Dec: depth mode, see gs_hw_frag.glsl
+                hwDraw = makeGfxProgram(hwz + readFile(dir + "/gs_hw_vert.glsl"), common + "\n#define HW_FRAG\n" + hwz + (hwTexOn() ? "#define HW_TEX\n" : "") + (std::getenv("TS2_GS_HWABL") ? "#define HWABL " + std::string(std::getenv("TS2_GS_HWABL")) + "\n" : std::string()) + readFile(dir + "/gs_raster.comp") + "\n" + readFile(dir + "/gs_hw_frag.glsl"), "gs_hw_draw");
                 // 17 Dec: anti-aliasing setting = real multisampling of the hardware targets (edges smoothed by the GPU, the
                 // pixel shaded once): 4 or 8 samples, when the driver can read/write multisampled images. TS2_GS_HWMSAA=0/4/8.
                 {
@@ -865,6 +866,7 @@ public:
             m_hwGl.clear();
             return;
         }
+        binNow();
         auto &lists = m_lists; auto &tiles = m_tilesBuf; lists.clear(); tiles.clear();
         const std::vector<uint32_t> &keys = m_tileOrder;
         {
@@ -1671,7 +1673,7 @@ public:
         shotDump(src, ow, oh);
         const size_t bytes = size_t(ow) * oh * 4u;
         if (vk) { const int t = vk->readAsync(bufs[src], 0, bytes); return t < 0 ? -1 : 1000 + t; }
-        const int k = int(m_prbNext); m_prbNext = (m_prbNext + 1u) % kRb;
+        const int k = int(m_prbNext); m_prbNext = (m_prbNext + 1u) % kPrb;
         AsyncRb &r = m_prb[k];
         if (r.fence) { std::vector<uint8_t> drop; presentPoll(k, drop, true); }
         // 16 Dec 2026 (CPU study: fetching the shown picture cost the GL thread 6.5-7 ms per frame at 2x, most of it reading
@@ -1705,7 +1707,7 @@ public:
     {
         TCat tcat_(this, 11);
         if (vk) return k >= 1000 && vk->readPoll(k - 1000, out, wait);
-        if (k < 0 || k >= int(kRb)) return false;
+        if (k < 0 || k >= int(kPrb)) return false;
         AsyncRb &r = m_prb[k];
         if (!r.fence) return false;
         GLenum st;
@@ -1749,7 +1751,10 @@ public:
         if (r) { ptr = m_lastPollPtr ? m_lastPollPtr : fallback.data(); bytes = m_lastPollBytes; if (vk) bytes = fallback.size(); }
         return r;
     }
-    AsyncRb m_prb[4]; uint32_t m_prbNext = 0;
+    // 18 Dec 2026 (j4880, copy path = Windows: in the menu every second shown picture was a repeat): the menu hands over two
+    // pictures per frame, each taking 2 slots, so with one frame of delay 4 slots wrapped around and dropped the pending ones.
+    static constexpr uint32_t kPrb = 8;
+    AsyncRb m_prb[kPrb]; uint32_t m_prbNext = 0;
     uint64_t m_pollAlready = 0, m_pollWaited = 0, m_pollBytes = 0;
     const uint8_t *m_lastPollPtr = nullptr; size_t m_lastPollBytes = 0; bool m_pollNoCopy = false;
     uint64_t m_shClutH = 0; std::unordered_map<uint64_t, std::vector<uint16_t>> m_clutSnap;   // 16 Dec: CPU-copy palette per slot hash   // 16 Dec research (TS2_GS_STATS)
@@ -2916,13 +2921,35 @@ private:
         // exact: rect flag 0x80000000 in the first word marks "test each tile" (more than 2 tiles, triangle)
         const bool exact = tileBinExact() && rec[0] == 0u && (tx1 - tx0 + 1u) * (ty1 - ty0 + 1u) > 2u;
         m_primRect.insert(m_primRect.end(), {tx0 | (exact ? 0x80000000u : 0u), ty0, tx1, ty1});
+        // 18 Dec (CPU side, big chunk): on the hardware path almost every pass is drawn whole by OpenGL and its tile counts
+        // were thrown away unread. Count the tiles only when a pass really goes to the compute path (binNow in flush).
+        // TS2_GS_LAZYBIN=0 = count every primitive at once as before.
+        if (hwRtOn && lazyBin()) { m_binLazy = true; return; }
+        binOne(rec.data(), tx0, ty0, tx1, ty1, exact);
+    }
+    static bool lazyBin() { static const bool on = [] { const char *e = std::getenv("TS2_GS_LAZYBIN"); return !(e && *e == '0'); }(); return on; }
+    bool m_binLazy = false;
+    void binNow()
+    {
+        if (!m_binLazy) return;
+        m_binLazy = false;
+        const uint32_t np = uint32_t(m_primRect.size() / 4u);
+        for (uint32_t pi = 0; pi < np; ++pi)
+        {
+            const uint32_t *r = &m_primRect[pi * 4u];
+            if (r[0] == 1u && r[1] == 0u && r[2] == 0u && r[3] == 0u) continue;   // empty rectangle
+            binOne(&m_prims[size_t(pi) * PS], r[0] & 0x7FFFFFFFu, r[1], r[2], r[3], (r[0] & 0x80000000u) != 0u);
+        }
+    }
+    void binOne(const uint32_t *rec, uint32_t tx0, uint32_t ty0, uint32_t tx1, uint32_t ty1, bool exact)
+    {
         uint64_t n = 0;
         for (uint32_t ty = ty0; ty <= ty1; ++ty)
         {
             uint32_t *row = &m_tileCnt[ty * 128u];
             for (uint32_t tx = tx0; tx <= tx1; ++tx)
             {
-                if (exact && !tileTouch(rec.data(), tx, ty)) continue;
+                if (exact && !tileTouch(rec, tx, ty)) continue;
                 if (row[tx]++ == 0u) m_tileOrder.push_back(tx | (ty << 16));
                 ++n;
             }

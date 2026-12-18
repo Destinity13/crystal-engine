@@ -5,6 +5,9 @@ layout(std430, binding = 2) readonly buffer PrimsV { uint primv[]; };   // own b
 uniform uint u_first;     // first primitive of this draw
 uniform vec2 u_target;    // size of the render target in PS2 pixels (frame width x height used)
 flat out uint v_p;
+#if defined(HWZ) && HWZ == 2
+uniform float u_zs;       // 18 Dec (TS2_GS_HWZ=2): depth from the vertices, see gs_hw_frag.glsl
+#endif
 void main()
 {
     // 17 Dec 2026 (step 3): six vertices per primitive. Triangle: corners 0-2, the second triangle collapses to a point.
@@ -35,5 +38,13 @@ void main()
         x = (q & 1u) != 0u ? x1 : x0; y = (q & 2u) != 0u ? y1 : y0;
     }
     v_p = p;
-    gl_Position = vec4(x / u_target.x * 2.0 - 1.0, y / u_target.y * 2.0 - 1.0, 0.0, 1.0);   // y down in PS2 = up in NDC: the target is read flipped
+    float zn = 0.0;
+#if defined(HWZ) && HWZ == 2
+    {   // triangle: the corner's own depth (prim words 14/16/18 hold it as a double); sprite, point, line: their flat depth (word 44)
+        const uint b = p * 48u;
+        const double zd = primv[b] == 0u ? packDouble2x32(uvec2(primv[b + 14u + (c < 3u ? c : 0u) * 2u], primv[b + 15u + (c < 3u ? c : 0u) * 2u])) : double(primv[b + 44u]);
+        zn = float(zd) * u_zs * 2.0 - 1.0;
+    }
+#endif
+    gl_Position = vec4(x / u_target.x * 2.0 - 1.0, y / u_target.y * 2.0 - 1.0, zn, 1.0);   // y down in PS2 = up in NDC: the target is read flipped
 }

@@ -719,6 +719,9 @@ bool coverTL(uint p, float px, float py)
 }
 uint zAt(uint p, float w0, float w1, float w2)
 {
+#if defined(HWZ) && HWZ == 1
+    { const float zf = fma(float(pd(p, 14u)), w0, fma(float(pd(p, 16u)), w1, float(pd(p, 18u)) * w2)); return uint(max(zf, 0.0) + 0.5); }   // 18 Dec: float depth (see gs_hw_frag.glsl)
+#endif
 #if defined(ABLATE) && ABLATE == 7
     { const float zf = float(pd(p, 14u)) * w0 + float(pd(p, 16u)) * w1 + float(pd(p, 18u)) * w2; return uint(max(zf, 0.0) + 0.5); }   // research: depth in float (cost of the double)
 #endif
