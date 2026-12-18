@@ -16,6 +16,31 @@ How to read this log: each entry says what was tried, how it was measured and wh
 
 ## 18 Dec 2026
 
+### ✅ Steam Deck check of the GPU work
+
+Same build, old switches against new, deathmatch on the Deck (job 0113):
+
+| | Old | New | Change |
+|---|---|---|---|
+| GPU drawing time, 2x (2 runs) | 87,106 / 84,274 ms | 74,803 / 73,185 ms | **-13.6 %** |
+| GPU drawing time, 3x | 141,516 ms | 110,184 ms | **-22.1 %** |
+| Lowest fps, 3x | 23.5 | 28.3 | **+20 %** |
+| Longest hitch, 3x | 210 ms | 113 ms | **-46 %** |
+
+<img src="img/steam-deck-gpu-chunks.svg" width="100%" alt="Steam Deck GPU work, old vs new">
+
+### ❌ Depth copy removed: small gain only
+
+Every fragment wrote an R32F depth copy next to the real depth buffer. The resolve now reads the depth buffer itself. Picture bit-identical (0.0 % pixels differ at the same frame), drawing time at 4x **-2.6 %**. Kept, but not the bandwidth win it looked like on paper.
+
+### ❌ Split passes off: worse on the Deck
+
+On the PC at 4x, switching split passes off cut sync time by 66 %. On the Deck the game ran **33 % slower** at 2x (62.8 > 41.8 fps) and 21 % slower at 3x, because the compute work it adds is not in the GPU timers. Lesson: the PC timers alone are not enough; every GPU decision gets a Deck run.
+
+### ❌ Write-back before odd primitives: no fix, much slower
+
+An attempt to fix garbage blocks at 1x by writing pending drawing back before each odd primitive did not remove them and raised sync time at 4x from 5.9 to 14.1 s. Switched off again the same evening.
+
 ### ✅ GPU textures for region-clamp sampling (`TS2_GS_HWREGCLAMP=1`, default)
 
 **Problem.** At 4x, 70 % of the GPU drawing time went into texture reads (with texture reads switched off for research, drawing time fell from 26,200 to 7,870 ms). Most of those reads did not use a real GPU texture. They went through the hand-written path that reads decoded texels from a buffer, which skips the texture units and their cache. Textures in GS "region clamp" mode (wrap mode 2) were always sent down that path.
