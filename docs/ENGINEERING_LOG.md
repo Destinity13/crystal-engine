@@ -16,6 +16,27 @@ How to read this log: each entry says what was tried, how it was measured and wh
 
 ## 18 Dec 2026
 
+### 🚀 Frame fetch: screen-effect strips drawn in hardware (`TS2_GS_HWFBFETCH=1`, default)
+
+**Problem.** TS2 draws its screen effects as thin strips over the finished frame, and every strip reads exactly the pixel it is about to write. A GPU cannot normally sample the image it renders into, so each strip was cut out of the hardware pass ("split pass"): stop, write the target back to GS memory, draw the strip on the compute path, load the result back, go on. Tens of thousands of times per match. On the Steam Deck this was the real brake at 3x.
+
+**Change.** The strip is drawn by the hardware path itself and reads the colour target as its texture behind a texture barrier, one strip per draw, the way PCSX2's hardware renderer handles "texture is the frame". Split passes, odd primitives and depth reloads drop to zero.
+
+**Measured.** Steam Deck, deathmatch, same build, on vs off:
+
+| | Off | On | Change |
+|---|---|---|---|
+| Average fps, 3x (2 runs) | 25.2 / 27.1 | 63.7 / 58.8 | **+130 %** |
+| Lowest fps, 3x | 20.5 / 17.7 | 28.0 / 29.4 | **+50 %** |
+| Windows below 58 fps, 3x | 10 of 10 | 1-2 of 10 | |
+| Average fps, 2x | 47.2 | 68.8 | **+46 %** |
+
+<img src="img/frame-fetch-steam-deck.svg" width="100%" alt="Frame fetch on the Steam Deck">
+
+PC at 4x (2 runs each): total GPU time **-23 %**, sync 5,834 > 2,074 ms (**-64 %**), compute detours 2,844 > 0 ms, split passes 1,126 > 0.
+
+**Checked.** Same frame on and off: identical apart from bot movement. It also removes a 1x bug: garbage blocks at the radar, ammo digits and health arc came from the split passes, and with no split passes they are gone (3 of 3 pictures clean). The test window is uncapped, so averages above 60 are possible there; in the game the frame rate is capped at 60.
+
 ### ✅ Steam Deck check of the GPU work
 
 Same build, old switches against new, deathmatch on the Deck (job 0113):

@@ -37,6 +37,8 @@ Most PS2 recomps borrow an emulator's GS for that. It works, but it's a black bo
 
 > **18 Dec 2026** · full details, misses included: [Engineering log](docs/ENGINEERING_LOG.md)
 
+<img src="docs/img/frame-fetch-steam-deck.svg" width="100%" alt="Frame fetch on the Steam Deck">
+
 <img src="docs/img/gpu-draw-4x.svg" width="100%" alt="GPU drawing time at 4x, step by step">
 
 <img src="docs/img/scoreboard-2026-12-18.svg" width="100%" alt="Engineering log 17-18 Dec 2026: wins, misses, open bugs">

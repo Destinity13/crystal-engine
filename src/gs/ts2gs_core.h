@@ -87,6 +87,7 @@ TS2GS_GL_FUNCS(TS2GS_DECL)
 TS2GS_GL_HW(TS2GS_DECL)
 // optional (zero copy into memory the window's Vulkan device shares, GL_EXT_memory_object_fd); null = not offered
 #define TS2GS_GL_EXT(X) \
+    X(void, glTextureBarrier, ()) \
     X(void, glCreateMemoryObjectsEXT, (GLsizei, GLuint *)) X(void, glMemoryObjectParameterivEXT, (GLuint, GLenum, const GLint *)) \
     X(void, glImportMemoryFdEXT, (GLuint, GLuint64, GLenum, GLint)) X(void, glNamedBufferStorageMemEXT, (GLuint, GLsizeiptr, GLuint, GLuint64)) \
     X(void, glGetUnsignedBytei_vEXT, (GLenum, GLuint, GLubyte *)) X(void, glDeleteMemoryObjectsEXT, (GLsizei, const GLuint *)) X(void, glDeleteBuffers, (GLsizei, const GLuint *)) \
@@ -342,7 +343,7 @@ public:
     // shared by every colour target that uses it, with its own sync state (gen), like a GPU texture cache does it.
     struct HwZ { uint32_t zbp = 0, zpsm = 0, fbw = 0, W = 0, H = 0; GLuint zc = 0, dep = 0; uint64_t gen = 0; };
     std::list<HwZ> m_hwZs;
-    struct HwGl { uint32_t fbp, fbw, psm, zbp, zpsm; uint32_t blend; float fix; uint32_t zfunc; bool zwrite, zread, amask; uint32_t y1; uint32_t afail; uint32_t cmask = 15u; };
+    struct HwGl { uint32_t fbp, fbw, psm, zbp, zpsm; uint32_t blend; float fix; uint32_t zfunc; bool zwrite, zread, amask; uint32_t y1; uint32_t afail; uint32_t cmask = 15u; bool fbRead = false; };
     std::vector<HwGl> m_hwGl;   // per draw state of the open pass (same index as m_states / SS)
     uint64_t hwColUploads = 0, hwZUploads = 0; bool m_hwGlZ = false; uint64_t hwSplitPasses = 0, hwSplitPrims = 0; std::vector<uint32_t> m_hwCul; uint64_t hwPasses = 0, hwPrimsDrawn = 0, hwUploads = 0, hwResolves = 0, hwRej[6] = {}, hwRejP[6] = {}, m_hwLastNp = 0; int m_hwLastWhy = -1;
     uint32_t hires = 1;   // TS2_GS_SCALE=2: the picture comes out at twice the width and height (presentFrame with ow/oh)   // anti-aliasing samples per pixel (TS2_GS_MSAA=4 -> 5 incl. centre, 8 -> 9)
@@ -488,7 +489,7 @@ public:
             {
                 // 18 Dec 2026: early-Z is the default (Deck 2x worst fps +28 %, in-game pictures checked); TS2_GS_HWZ=0 = exact double depth per fragment, 1 = float fma
             static const std::string hwz = [] { const char *e = std::getenv("TS2_GS_HWZ"); const char k = e && *e ? *e : '2'; return (k == '1' || k == '2') ? std::string("#define HWZ ") + k + "\n" : std::string(); }();   // 18 Dec: depth mode, see gs_hw_frag.glsl
-                hwDraw = makeGfxProgram(hwz + readFile(dir + "/gs_hw_vert.glsl"), common + "\n#define HW_FRAG\n" + hwz + (hwTexOn() ? (hwAnisoOn() ? "#define HW_TEX\n#define HW_ANISO\n" : "#define HW_TEX\n") : "") + (std::getenv("TS2_GS_HWABL") ? "#define HWABL " + std::string(std::getenv("TS2_GS_HWABL")) + "\n" : std::string()) + readFile(dir + "/gs_raster.comp") + "\n" + readFile(dir + "/gs_hw_frag.glsl"), "gs_hw_draw");
+                hwDraw = makeGfxProgram(hwz + readFile(dir + "/gs_hw_vert.glsl"), common + "\n#define HW_FRAG\n" + hwz + (hwZcopyOn() ? "" : "#define HW_NOZC\n") + (hwTexOn() ? (hwAnisoOn() ? "#define HW_TEX\n#define HW_ANISO\n" : "#define HW_TEX\n") : "") + (std::getenv("TS2_GS_HWABL") ? "#define HWABL " + std::string(std::getenv("TS2_GS_HWABL")) + "\n" : std::string()) + readFile(dir + "/gs_raster.comp") + "\n" + readFile(dir + "/gs_hw_frag.glsl"), "gs_hw_draw");
                 // 17 Dec: anti-aliasing setting = real multisampling of the hardware targets (edges smoothed by the GPU, the
                 // pixel shaded once): 4 or 8 samples, when the driver can read/write multisampled images. TS2_GS_HWMSAA=0/4/8.
                 {
@@ -501,7 +502,7 @@ public:
                     hwMs = uint32_t(want);
                 }
                 const std::string msDef = hwMs ? "#define HW_MS\n#define HW_SAMPLES " + std::to_string(hwMs) + "\n" : std::string();
-                hwSync = makeProgram(common, msDef + readFile(dir + "/hw_sync.comp"), "hw_sync");
+                hwSync = makeProgram(common, msDef + (hwZcopyOn() ? "" : "#define HW_NOZC\n") + readFile(dir + "/hw_sync.comp"), "hw_sync");
                 hwZfill = makeGfxProgram(readFile(dir + "/hw_zfill.vert"), msDef + readFile(dir + "/hw_zfill.frag"), "hw_zfill");
                 if (hwDraw && hwSync && hwZfill) { glCreateVertexArrays(1, &hwVao); hwRtOn = true; }
                 std::fprintf(stderr, "[ts2gs] hardware targets (new renderer, step 1): %s, multisampling %ux\n", hwRtOn ? "on" : "failed, compute path", hwMs);
@@ -840,6 +841,11 @@ public:
             m_hwCulRb.clear();
             for (uint32_t k = 0; k < m_primHw.size(); ++k) if (m_primHw[k]) { m_hwCul.push_back(k); if (size_t(k) * 4u + 3u < m_primRb.size()) m_hwCulRb.insert(m_hwCulRb.end(), &m_primRb[size_t(k) * 4u], &m_primRb[size_t(k) * 4u] + 4); else m_hwCulRb.insert(m_hwCulRb.end(), {-1, -1, -1, -1}); if (m_hwCul.size() > 16u) break; }
             hwSplit = !m_hwCul.empty() && m_hwCul.size() <= 16u && m_primHw.size() >= 8u * m_hwCul.size();
+            // 18 Dec 2026 evening (1x: garbage blocks at the radar, ammo digits, health arc and the right picture edge; j4948: gone with
+            // split passes off or with the alpha-fail hardware draw off): a split pass whose states use the alpha-fail draw goes to
+            // the compute path whole. TS2_GS_HWSPLITAF=0 = split them as before.
+            static const bool splitAf = [] { const char *e = std::getenv("TS2_GS_HWSPLITAF"); return !(e && *e == '0'); }();
+            if (hwSplit && splitAf) for (const HwGl &g : m_hwGl) if (g.afail) { hwSplit = false; ++hwSplitAfOff; break; }
             if (hwSplit) for (uint32_t k : m_hwCul) ++m_culWhy[m_primHw[k] < HW_N ? m_primHw[k] : 0];
         }
         if (!hwPassOn()) { m_primHw.clear(); m_primRb.clear(); }
@@ -870,7 +876,7 @@ public:
             m_prims.clear(); m_states.clear(); m_stateIdx.clear(); m_tileOrder.clear(); m_writes.clear(); m_reads.clear(); m_cacheValid = false; m_passHasFeedback = false; m_fbB.on = false;
             m_hwGl.clear();
             static long shown = 0; if (presentCount() - shown >= 600) { shown = presentCount(); std::fprintf(stderr, "[hwrt] passes in hardware %llu, primitives %llu, uploads %llu (colour %llu, depth %llu), resolves %llu (memory ops: all %llu, targeted %llu, sample 0 only %llu), direct display reads %llu (missed %llu), GPU ms draw %.0f sync %.0f odd %.0f zfill %.0f tex %.0f present %.0f, GPU textures %llu (runs with one %llu)\n", (unsigned long long)hwPasses, (unsigned long long)hwPrimsDrawn, (unsigned long long)hwUploads, (unsigned long long)hwColUploads, (unsigned long long)hwZUploads, (unsigned long long)hwResolves, (unsigned long long)hwOpResolveAll, (unsigned long long)hwOpResolveHit, (unsigned long long)hwS0Resolves, (unsigned long long)hwDirectReads, (unsigned long long)hwDirectMiss, gpuHwDrawMs, gpuHwSyncMs, gpuHwMiscMs[0], gpuHwMiscMs[1], gpuHwMiscMs[2], gpuPresMs, (unsigned long long)hwTexMade, (unsigned long long)hwTexRuns);
-                std::fprintf(stderr, "[hwrt] split passes %llu (odd primitives on the compute path %llu; write-back by box %llu, whole %llu)\n", (unsigned long long)hwSplitPasses, (unsigned long long)hwSplitPrims, (unsigned long long)culBoxKnown, (unsigned long long)culBoxUnknown);
+                std::fprintf(stderr, "[hwrt] split passes %llu (odd primitives on the compute path %llu; write-back by box %llu, whole %llu, pending fixed %llu, alpha-fail passes not split %llu, frame-fetch strips %llu in %llu draws)\n", (unsigned long long)hwSplitPasses, (unsigned long long)hwSplitPrims, (unsigned long long)culBoxKnown, (unsigned long long)culBoxUnknown, (unsigned long long)culPendingFix, (unsigned long long)hwSplitAfOff, (unsigned long long)hwFbFetchPrims, (unsigned long long)hwFbFetchDraws);
                 for (int i = 0; i < 32; ++i) if (m_opHitBy[i]) std::fprintf(stderr, "[hwrt]    targeted write-back before memory op %d: %llu\n", i, (unsigned long long)m_opHitBy[i]);
                 for (int i = 0; i < 32; ++i) if (m_opAllBy[i]) std::fprintf(stderr, "[hwrt]    full write-back before memory op %d: %llu\n", i, (unsigned long long)m_opAllBy[i]);
                 for (int i = 1; i < HW_N; ++i) if (m_culWhy[i]) std::fprintf(stderr, "[hwrt]    odd primitive because: %-22s %llu\n", hwWhyName(i), (unsigned long long)m_culWhy[i]);
@@ -959,9 +965,13 @@ public:
     // hardware bilinear/trilinear/anisotropic filtering instead of 4-16 buffer reads per sample. GPU-to-GPU copy out of the
     // decTex buffer (pixel unpack), made once per copy (key: decTex epoch + place, immutable until the pool starts over).
     // TS2_GS_HWTEX=0 off (then the shader reads the buffer as before).
+    // 18 Dec 2026 evening (4x: 68 % of GPU draw time is fixed cost per pixel, not shading): every fragment wrote colour (RGBA16F)
+    // AND an R32F depth copy next to the real depth buffer. The copy now goes away: the resolve reads the depth buffer itself
+    // (same value, it is what the copy held) and the R32F texture is only a staging area for uploads (zfill). TS2_GS_HWZCOPY=1 old way.
+    static bool hwZcopyOn() { static const bool on = [] { const char *e = std::getenv("TS2_GS_HWZCOPY"); return e && *e == '1'; }(); return on; }
     static bool hwAnisoOn() { static const bool on = [] { const char *e = std::getenv("TS2_GS_HWANISO"); return !(e && *e == '0'); }(); return on; }
     static bool hwTexOn() { static const bool on = [] { const char *e = std::getenv("TS2_GS_HWTEX"); return !(e && *e == '0'); }(); return on; }
-    std::unordered_map<uint64_t, GLuint> m_hwTex; uint32_t m_hwTexEpoch = 0; uint64_t hwTexMade = 0, hwTexRuns = 0;
+    std::unordered_map<uint64_t, GLuint> m_hwTex; uint32_t m_hwTexEpoch = 0; uint64_t hwTexMade = 0, hwTexRuns = 0, culPendingFix = 0, hwSplitAfOff = 0, hwFbFetchPrims = 0, hwFbFetchDraws = 0;
     GLuint hwTexFor(const uint32_t *sw)
     {
         if (!hwTexOn() || !glTextureSubImage2D || !glBindBuffer) return 0;
@@ -1036,8 +1046,8 @@ public:
         }
         r.z = &z; r.zc = z.zc; r.dep = z.dep;   // shared depth (all attachments of a framebuffer have the same size: z.W x z.H)
         glCreateFramebuffers(1, &r.fbo);
-        glNamedFramebufferTexture(r.fbo, 0x8CE0 /* COLOR0 */, r.col, 0); glNamedFramebufferTexture(r.fbo, 0x8CE1 /* COLOR1 */, r.zc, 0); glNamedFramebufferTexture(r.fbo, 0x8D00 /* DEPTH */, r.dep, 0);
-        const GLenum db[2] = {0x8CE0, 0x8CE1}; glNamedFramebufferDrawBuffers(r.fbo, 2, db);
+        glNamedFramebufferTexture(r.fbo, 0x8CE0 /* COLOR0 */, r.col, 0); if (hwZcopyOn()) glNamedFramebufferTexture(r.fbo, 0x8CE1 /* COLOR1 */, r.zc, 0); glNamedFramebufferTexture(r.fbo, 0x8D00 /* DEPTH */, r.dep, 0);
+        const GLenum db[2] = {0x8CE0, 0x8CE1}; glNamedFramebufferDrawBuffers(r.fbo, hwZcopyOn() ? 2 : 1, db);
         const GLenum stt = glCheckNamedFramebufferStatus(r.fbo, 0x8D40);
         std::fprintf(stderr, "[hwrt] target fbp %u fbw %u psm %u zbp %u: %ux%u (%ux%u texels)%s\n", g.fbp, g.fbw, g.psm, g.zbp, W, H, W * N, H * N, stt == 0x8CD5 ? "" : " INCOMPLETE");
         m_hwRts.push_back(r);
@@ -1150,6 +1160,7 @@ public:
         if (noSync) return;   // research: wrong picture, measures what the sync costs
         glBindImageTexture(0, r.col, 0, 0, 0, 0x88BA /* READ_WRITE */, 0x881A);
         glBindImageTexture(1, r.zc, 0, 0, 0, 0x88BA, 0x822E);
+        if (!hwZcopyOn()) glBindTextureUnit(5, r.dep);   // the resolve reads depth from the depth buffer
         uint32_t P[16] = {dir, r.psm, r.fbp << 5, r.fbw, x0, y0, w, h, std::max<uint32_t>(hires, 1u), r.zpsm, r.zbp << 5, dep ? 1u : 0u, col ? 1u : 0u, r.zpsm == 0x31u ? 1u : 0u, s0 ? 1u : 0u};
         run(hwSync, P, (w * h + 63u) / 64u, 1, 1);
         glMemoryBarrier(0xFFFFFFFFu);
@@ -1168,6 +1179,7 @@ public:
         if (!hwRtOn) return;
         for (HwRt &r : m_hwRts) if (r.dirty && &r != keep) hwResolveOne(r);
     }
+    static bool hwFbFetchOn() { static const bool on = [] { const char *e = std::getenv("TS2_GS_HWFBFETCH"); return !(e && *e == '0'); }() && glTextureBarrier; return on; }
     static bool hwSplitOn() { static const bool on = [] { const char *e = std::getenv("TS2_GS_HWSPLIT"); return !(e && *e == '0'); }(); return on; }
     // one primitive of the open pass on the compute path (its own tile list), GS memory must be current
     void computeOnePrim(uint32_t k)
@@ -1253,8 +1265,8 @@ public:
             { const bool tq = tqBegin(6); glDrawArrays(4 /* TRIANGLES */, 0, 3); if (tq) glEndQuery(GL_TIME_ELAPSED); }
         }
         glUseProgram(hwDraw);
-        static GLint locFirst = -1, locTarget = -1, locScale = -1, locTex = -1, locZs = -1, locAt = -1;
-        if (locFirst < 0) { locFirst = glGetUniformLocation(hwDraw, "u_first"); locTarget = glGetUniformLocation(hwDraw, "u_target"); locScale = glGetUniformLocation(hwDraw, "u_scale"); locTex = glGetUniformLocation(hwDraw, "u_hwTex"); locZs = glGetUniformLocation(hwDraw, "u_zs"); locAt = glGetUniformLocation(hwDraw, "u_atMode"); }
+        static GLint locFirst = -1, locTarget = -1, locScale = -1, locTex = -1, locZs = -1, locAt = -1, locFb = -1;
+        if (locFirst < 0) { locFirst = glGetUniformLocation(hwDraw, "u_first"); locTarget = glGetUniformLocation(hwDraw, "u_target"); locScale = glGetUniformLocation(hwDraw, "u_scale"); locTex = glGetUniformLocation(hwDraw, "u_hwTex"); locZs = glGetUniformLocation(hwDraw, "u_zs"); locAt = glGetUniformLocation(hwDraw, "u_atMode"); locFb = glGetUniformLocation(hwDraw, "u_fbRead"); }
         glUniform2f(locTarget, float(W), float(H)); glUniform1f(locScale, float(N)); glUniform1f(locZs, rt.zpsm == 0x31u ? 1.0f / 16777216.0f : 1.0f / 4294967296.0f);
         glEnable(0x0B71); glDisablei(0x0BE2, 1);
         const uint32_t np = uint32_t(m_prims.size() / PS);
@@ -1268,6 +1280,23 @@ public:
                 glBindFramebuffer(0x8D40, 0); glMemoryBarrier(0xFFFFFFFFu);
                 static const bool culBox = [] { const char *e = std::getenv("TS2_GS_HWCULBOX"); return !(e && *e == '0'); }();
                 const int32_t *rb = (ci * 4u + 3u < m_hwCulRb.size()) ? &m_hwCulRb[ci * 4u] : nullptr;
+                // 18 Dec 2026 evening (1x: garbage blocks at the radar, ammo digits and health arc, compute path clean): with the lazy
+                // write-back (default since 17 Dec) the target can still hold drawing of EARLIER passes that GS memory does not have
+                // yet. The odd primitive runs on the compute path on GS memory and its box is then loaded back into the target, so it
+                // blended onto stale memory and that went back over the target. Pending drawing where the primitive reads and draws
+                // is written back first. TS2_GS_HWSPLITFIX=0 = old.
+                static const bool splitFix = [] { const char *e = std::getenv("TS2_GS_HWSPLITFIX"); return e && *e == '1'; }();   // j4947/j4949: did not remove the garbage, sync time 5.9 -> 14.1 s at 4x: off
+                if (splitFix && rt.dirty)
+                {
+                    const uint32_t *pr0 = &m_prims[size_t(i) * PS];
+                    const bool known = rb && rb[2] >= 0;
+                    const int bxs[2][4] = {{known ? rb[0] : 0, known ? rb[1] : 0, known ? rb[2] : int(W) - 1, known ? rb[3] : int(H) - 1}, {int(pr0[2]), int(pr0[3]), int(pr0[4]), int(pr0[5])}};
+                    for (const auto &q : bxs)
+                    {
+                        const int x0 = std::max({rt.dx0, q[0], 0}), y0 = std::max({rt.dy0, q[1], 0}), x1 = std::min({rt.dx1, q[2], int(W) - 1}), y1 = std::min({rt.dy1, q[3], int(H) - 1});
+                        if (x1 >= x0 && y1 >= y0) { hwSyncRun(rt, 0u, uint32_t(x0), uint32_t(y0), uint32_t(x1 - x0 + 1), uint32_t(y1 - y0 + 1), rt.dz); ++culPendingFix; }
+                    }
+                }
                 if (px1 >= 0 && culBox && rb && rb[2] >= 0)
                 {   // 17 Dec evening: only where the primitive reads (its texel box) and draws (its box), clipped to what the hardware
                     // drew since the last full write-back; the rest stays pending (the union is kept, written back at the end)
@@ -1330,6 +1359,17 @@ public:
             glColorMaski(0, (g.cmask & 1u) != 0u, (g.cmask & 2u) != 0u, (g.cmask & 4u) != 0u, (g.cmask & 8u) != 0u && !g.amask); glColorMaski(1, g.zwrite ? 1 : 0, 0, 0, 0);
             glUniform1ui(locFirst, i);
             glUniform1ui(locAt, g.afail ? 1u : 0u);
+            if (locFb >= 0) glUniform1ui(locFb, g.fbRead ? 1u : 0u);
+            if (g.fbRead)
+            {   // strips that read their own pixel: one by one, each behind a texture barrier (it sees what the strips before it wrote)
+                glBindTextureUnit(2, rt.col);
+                for (uint32_t k = i; k < j; ++k) { glTextureBarrier(); glDrawArrays(4, GLint((k - i) * 6u), 6); ++hwFbFetchDraws; }
+                glTextureBarrier();
+                if (locFb >= 0) glUniform1ui(locFb, 0u);
+                for (uint32_t k = i; k < j; ++k) { const uint32_t *r = &m_prims[size_t(k) * PS]; bx0 = std::min(bx0, int(r[2])); by0 = std::min(by0, int(r[3])); bx1 = std::max(bx1, int(r[4])); by1 = std::max(by1, int(r[5]));
+                                                   px0 = std::min(px0, int(r[2])); py0 = std::min(py0, int(r[3])); px1 = std::max(px1, int(r[4])); py1 = std::max(py1, int(r[5])); }
+                i = j; continue;
+            }
             const bool tq = timing; if (tq) { if (qUsed == queries.size()) { queries.resize(queries.size() + 256); qFeedback.resize(queries.size()); glGenQueries(256, queries.data() + qUsed); } qFeedback[qUsed] = 4; glBeginQuery(GL_TIME_ELAPSED, queries[qUsed++]); }
             glDrawArrays(4, 0, GLsizei((j - i) * 6u));
             if (g.afail)
@@ -2963,6 +3003,12 @@ private:
         if (phasen()) fullMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tFull).count();
         std::memcpy(&m_cacheState, &st, sizeof st); m_cacheSi = si; m_cacheSelf = self; m_cacheOne = one; m_cacheValid = true;
         m_curHw = m_cacheHw = (hwPassOn() || hwRtOn) ? hwClass(st, rec[0]) : 0u;
+        // 18 Dec 2026 night (Steam Deck: split passes, i.e. TS2's screen-effect strips that read their own pixel, cost a write-back
+        // before and an upload after every one of them on the compute path; 5.4 s of sync at 4x): such a strip reads exactly the
+        // pixel it writes, so the hardware path draws it itself and reads the colour target as its texture behind a texture
+        // barrier (what PCSX2's hardware renderer does for "texture is the frame"). TS2_GS_HWFBFETCH=0 = compute path as before.
+        if (m_curHw == HW_FEEDBACK && one && hwFbFetchOn() && !hwMs && !(c.test & 1u && ((c.test >> 12) & 3u)) && si < m_hwGl.size())
+        { m_curHw = m_cacheHw = 0u; m_hwGl[si].fbRead = true; ++hwFbFetchPrims; }
         addPrim(rec);
         if (singlePass || (self && !m_fbB.on)) flush();
     }

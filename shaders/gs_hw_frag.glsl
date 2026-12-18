@@ -3,7 +3,9 @@
 // Prepended at build: #version, SSK/HIRES defines, #define HW_FRAG, gs_common.glsl, gs_raster.comp.
 flat in uint v_p;
 layout(location = 0) out vec4 o_col;
+#ifndef HW_NOZC
 layout(location = 1) out float o_z;   // 17 Dec 2026: depth copy (R32F) for the sync with GS memory
+#endif
 uniform float u_scale;    // N (real resolution factor)
 uniform uint u_atMode;    // 17 Dec: 0 alpha test as the GS (fail = keep nothing), 1 passing fragments only, 2 failing only
 uniform float u_zs;       // 2^-24 for 24-bit depth (exact in a float), 2^-32 for 32-bit
@@ -11,7 +13,11 @@ uniform float u_zs;       // 2^-24 for 24-bit depth (exact in a float), 2^-32 fo
 // space like the GS, no perspective) and never writes gl_FragDepth, so the GPU tests depth before shading (early-Z) and covered
 // fragments cost nothing. TS2_GS_HWZ=1: per-fragment depth in float with fma instead of double (doubles: 1/16 speed on AMD, 1/64 on
 // RTX 30). 0 = exact double depth per fragment (as before).
-#if defined(HWZ) && HWZ == 2
+#if defined(HW_NOZC) && defined(HWZ) && HWZ == 2
+#define SETZ(v)
+#elif defined(HW_NOZC)
+#define SETZ(v) gl_FragDepth = (v)
+#elif defined(HWZ) && HWZ == 2
 #define SETZ(v) o_z = gl_FragCoord.z
 #else
 #define SETZ(v) gl_FragDepth = (v); o_z = gl_FragDepth

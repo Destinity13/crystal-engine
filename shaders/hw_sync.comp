@@ -21,12 +21,22 @@ uint packC(vec4 c) { const uvec4 u = uvec4(clamp(round(c * vec4(255.0, 255.0, 25
 vec4 unpackC4(uint v) { return vec4(float(v & 0xFFu), float((v >> 8) & 0xFFu), float((v >> 16) & 0xFFu), float(v >> 24)) / vec4(255.0, 255.0, 255.0, 128.0); }
 #ifdef HW_MS
 vec4 colAt(ivec2 t, int s) { if (s >= 0) return imageLoad(rtCol, t, s % HW_SAMPLES); vec4 c = vec4(0.0); for (int i = 0; i < HW_SAMPLES; ++i) c += imageLoad(rtCol, t, i); return c / float(HW_SAMPLES); }
+#ifdef HW_NOZC
+layout(binding = 5) uniform sampler2DMS rtDep;   // 18 Dec: depth read straight from the depth buffer (no R32F copy)
+float zAtT(ivec2 t, int s) { if (s >= 0) return texelFetch(rtDep, t, s % HW_SAMPLES).r; float z = 0.0; for (int i = 0; i < HW_SAMPLES; ++i) z = max(z, texelFetch(rtDep, t, i).r); return z; }
+#else
 float zAtT(ivec2 t, int s) { if (s >= 0) return imageLoad(rtZ, t, s % HW_SAMPLES).r; float z = 0.0; for (int i = 0; i < HW_SAMPLES; ++i) z = max(z, imageLoad(rtZ, t, i).r); return z; }
+#endif
 void colPut(ivec2 t, int s, vec4 c) { if (s >= 0) { imageStore(rtCol, t, s % HW_SAMPLES, c); return; } for (int i = 0; i < HW_SAMPLES; ++i) imageStore(rtCol, t, i, c); }
 void zPut(ivec2 t, int s, float z) { if (s >= 0) { imageStore(rtZ, t, s % HW_SAMPLES, vec4(z)); return; } for (int i = 0; i < HW_SAMPLES; ++i) imageStore(rtZ, t, i, vec4(z)); }
 #else
 vec4 colAt(ivec2 t, int s) { return imageLoad(rtCol, t); }
+#ifdef HW_NOZC
+layout(binding = 5) uniform sampler2D rtDep;   // 18 Dec: depth read straight from the depth buffer (no R32F copy)
+float zAtT(ivec2 t, int s) { return texelFetch(rtDep, t, 0).r; }
+#else
 float zAtT(ivec2 t, int s) { return imageLoad(rtZ, t).r; }
+#endif
 void colPut(ivec2 t, int s, vec4 c) { imageStore(rtCol, t, c); }
 void zPut(ivec2 t, int s, float z) { imageStore(rtZ, t, vec4(z)); }
 #endif
