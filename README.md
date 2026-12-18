@@ -43,6 +43,10 @@ Most PS2 recomps borrow an emulator's GS for that. It works, but it's a black bo
 
 <img src="docs/img/early-z-steam-deck.svg" width="100%" alt="Early-Z on the Steam Deck">
 
+**Issue #61 fixed:** the black wedges in the 16:9 sky came from the port's radar rule, not from the renderer. The full hunt, with every suspect that was ruled out, is in the log.
+
+<img src="docs/img/sky-wedges-61.svg" width="100%" alt="Black share of the 16:9 sky before and after the fix">
+
 **Next on the CPU side:** primitive setup is ~61 % of the renderer thread on the Deck, one GS download per frame another ~17 %.
 
 <img src="docs/img/gs-thread-steam-deck.svg" width="100%" alt="Renderer thread time per frame on the Steam Deck">
@@ -134,7 +138,7 @@ Every knob is an environment switch (`TS2_GS_*`), so every change can be measure
 - [x] no double precision in shaders (Nvidia)
 - [x] early-Z on the hardware path: Steam Deck worst fps +28 % (switch, default after the full test)
 - [x] build and test on the Steam Deck with the package's own Zig toolchain
-- [ ] fix the black wedges and hard boxes in the sky (under investigation, see the log)
+- [x] black wedges in the 16:9 sky (issue #61): found in the radar rule of the HUD squeeze, fixed, 5.7 % > 1.3 % black
 - [ ] primitive setup and the per-frame GS download on the CPU side
 - [ ] zero copy on Windows (shared GPU memory through Win32 handles, like Linux already does)
 - [ ] self-reading effects (radar, screen effects) on the hardware path through texture copies

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="360" viewBox="0 0 920 360" font-family="Inter,'Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b1020"/><stop offset="1" stop-color="#141b33"/></linearGradient>
+<linearGradient id="gNew" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#36d6e7"/><stop offset="1" stop-color="#9b7bff"/></linearGradient>
+<linearGradient id="gNewV" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#9b7bff"/><stop offset="1" stop-color="#36d6e7"/></linearGradient>
+<linearGradient id="edge" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#36d6e7" stop-opacity=".9"/><stop offset="1" stop-color="#9b7bff" stop-opacity=".9"/></linearGradient>
+</defs>
+<rect x="0.5" y="0.5" width="919" height="359" rx="18" fill="url(#bg)" stroke="#2a3463"/>
+<rect x="28" y="0" width="120" height="3" rx="1.5" fill="url(#edge)"/>
+<text x="28" y="44" fill="#e8ecf8" font-size="22" font-weight="700">Issue #61: black wedges in the 16:9 sky</text>
+<text x="28" y="68" fill="#8f9bc0" font-size="13.5">Black share of the upper sky area, free camera over Mexican Mission, 60-80 sky pictures per run.</text>
+<rect x="82.0" y="237.3" width="108.0" height="30.7" rx="8" fill="#5b6488"/><text x="136.0" y="227.3" fill="#e8ecf8" font-size="16" font-weight="700" text-anchor="middle">1.26 %</text><text x="136.0" y="292" fill="#e8ecf8" font-size="13.5" font-weight="600" text-anchor="middle">4:3 reference</text><rect x="298.0" y="128.0" width="108.0" height="140.0" rx="8" fill="#ff6b81"/><text x="352.0" y="118.0" fill="#e8ecf8" font-size="16" font-weight="700" text-anchor="middle">5.74 %</text><text x="352.0" y="292" fill="#e8ecf8" font-size="13.5" font-weight="600" text-anchor="middle">16:9 before</text><rect x="514.0" y="234.6" width="108.0" height="33.4" rx="8" fill="#36d6e7"/><text x="568.0" y="224.6" fill="#e8ecf8" font-size="16" font-weight="700" text-anchor="middle">1.37 %</text><text x="568.0" y="292" fill="#e8ecf8" font-size="13.5" font-weight="600" text-anchor="middle">16:9 fixed, run 1</text><rect x="730.0" y="236.5" width="108.0" height="31.5" rx="8" fill="#9b7bff"/><text x="784.0" y="226.5" fill="#e8ecf8" font-size="16" font-weight="700" text-anchor="middle">1.29 %</text><text x="784.0" y="292" fill="#e8ecf8" font-size="13.5" font-weight="600" text-anchor="middle">16:9 fixed, run 2</text><line x1="28" y1="268" x2="892" y2="268" stroke="#263056"/><text x="892" y="344" fill="#8f9bc0" font-size="12" text-anchor="end">the rest is the normal black picture border · radar rule moved 400 &gt; 0 sky packets</text>
+</svg>

@@ -36,11 +36,11 @@ How to read this log: each entry says what was tried, how it was measured and wh
 
 **Checked.** Six in-game pictures in the middle of a match: walls hide what is behind them, weapons stay in front, bullet holes on walls (two surfaces at the same depth, the hardest case for this change) draw correctly. It ships as a switch first and becomes the default after the full test.
 
-### 🟡 Lazy tile binning: a small win, not the big one
+### ❌ Lazy tile binning: no real gain, switched off again
 
-**Idea.** The pass builder sorted every primitive into 16x16 tiles while it was submitted. On the hardware path almost every pass is drawn whole by the GPU, so those tile lists were thrown away unread. Now tiles are counted only when a pass really goes to the compute path (`TS2_GS_LAZYBIN=0` restores the old way).
+**Idea.** The pass builder sorted every primitive into 16x16 tiles while it was submitted. On the hardware path almost every pass is drawn whole by the GPU, so those tile lists were thrown away unread. The new way counts tiles only when a pass really goes to the compute path (`TS2_GS_LAZYBIN=1`).
 
-**Measured.** PC, same level and route, 2 runs each way: the binning phase **-15 %**, primitive setup **-3 %**, renderer thread **-1 %**. It stays in because it costs nothing, but the earlier estimate was too optimistic: the timer around "binning" also covered storing the primitive itself. Lesson written down: profile functions before estimating from phase timers.
+**Correction, said openly.** The first numbers in this log (-3 % submit) came from a run that, as the pictures showed later, never left the profile name menu: a direct level start without a saved profile. Measured again in a real deathmatch (PC, 2x, 2 runs each way, numbers per primitive because every run sees a different scene): the binning phase **-20 %**, primitive setup **unchanged**. The runs with it also showed fewer primitives on both the PC and the Steam Deck, which is not understood, so it is **off by default** until it is. Lessons: profile functions before estimating from phase timers, and look at the pictures of every measuring run.
 
 ### 🔍 Where the renderer thread spends a frame (Steam Deck)
 
@@ -64,16 +64,26 @@ That is exactly the path a player's setup takes, so every Deck test is also a te
 - **EE clock scaling.** More guest cycles per frame did not help anything; at 130 % it was slower. Kept at 100 %.
 - **Chasing the wrong counter.** "Frames drawn" counts VBlanks with real drawing work, not the frame rate, and slow pad reads near the VBlank edge are read-time jitter, not dropped frames. The visible frame rate was 59.9 in every match. Documented so nobody chases them again.
 
-### 🔴 Open: black wedges and hard boxes in the sky
+### ✅ Issue #61: black wedges in the 16:9 sky, found and fixed
 
-Reproduced on the Steam Deck in Mexican Mission, looking up: large black wedge shapes, hard-edged bright and dark boxes over the sky, thin seams along the skybox edges at 3x.
+Players reported black wedges in the sky (Mexican Mission, and others) and coloured noise at the right picture edge. It took a test bench first: the deathmatch never shows the same view twice, so the free camera flies above the level and looks up, 60-80 sky pictures per run, and a script counts the black share of the upper sky area.
 
-What we know so far:
+What it was **not**, each ruled out by measurement:
 
-- **Not the hardware path:** the compute path shows the wedges too.
-- **Not upscaling:** they are there at 1x.
-- They change shape from run to run and can reach the bottom of the screen, which points at huge triangles whose corners are converted wrongly, or at the sun glare being computed from wrong data.
-- Next: VU1 transform and clipping (fast vs exact float, recompiled vs interpreted), then the per-frame GS download the game uses.
+| Suspect | Result |
+|---|---|
+| hardware path | wedges on the compute path too |
+| upscaling | wedges at 1x too |
+| fast VU1 floats | wedges with exact FMAC too |
+| corners behind the camera | 0 of 44 million textured triangles |
+| corners wrapping the 16-bit GS range | 0 of 50 million triangles |
+| the 15 aspect words of the 16:9 patch | all at the game's value: still 6.9 % |
+
+What it **was**: switching off the port's HUD squeeze removed them (7.7 % > 1.8 %), and inside it the **radar rule**. It moves the 3D parts of the arcade radar to the screen edge together with the 2D HUD. The sky and parts of the floor are also drawn without a depth test, and pieces that happened to lie near the rank, radar or ammo display were squeezed with it. The log of all 400 moved packets showed the difference: every wrong one was cut at the picture edge by the game, the radar's own parts never touch it. The rule now ignores packets that touch the edge (`TS2_RADAR_RAND=0` = old rule).
+
+<img src="img/sky-wedges-61.svg" width="100%" alt="Black share of the 16:9 sky before and after the fix">
+
+The coloured noise around the radar and at the right edge came from the same rule and is gone too.
 
 ---
 

@@ -485,7 +485,8 @@ public:
         if (!vk && glCreateTextures && glNamedFramebufferDrawBuffers && glColorMaski && glEnablei)
             if (const char *e = std::getenv("TS2_GS_HWRT"); e && *e == '1')
             {
-                static const std::string hwz = [] { const char *e = std::getenv("TS2_GS_HWZ"); return (e && (*e == '1' || *e == '2')) ? std::string("#define HWZ ") + e[0] + "\n" : std::string(); }();   // 18 Dec: depth mode, see gs_hw_frag.glsl
+                // 18 Dec 2026: early-Z is the default (Deck 2x worst fps +28 %, in-game pictures checked); TS2_GS_HWZ=0 = exact double depth per fragment, 1 = float fma
+            static const std::string hwz = [] { const char *e = std::getenv("TS2_GS_HWZ"); const char k = e && *e ? *e : '2'; return (k == '1' || k == '2') ? std::string("#define HWZ ") + k + "\n" : std::string(); }();   // 18 Dec: depth mode, see gs_hw_frag.glsl
                 hwDraw = makeGfxProgram(hwz + readFile(dir + "/gs_hw_vert.glsl"), common + "\n#define HW_FRAG\n" + hwz + (hwTexOn() ? "#define HW_TEX\n" : "") + (std::getenv("TS2_GS_HWABL") ? "#define HWABL " + std::string(std::getenv("TS2_GS_HWABL")) + "\n" : std::string()) + readFile(dir + "/gs_raster.comp") + "\n" + readFile(dir + "/gs_hw_frag.glsl"), "gs_hw_draw");
                 // 17 Dec: anti-aliasing setting = real multisampling of the hardware targets (edges smoothed by the GPU, the
                 // pixel shaded once): 4 or 8 samples, when the driver can read/write multisampled images. TS2_GS_HWMSAA=0/4/8.
@@ -613,6 +614,36 @@ public:
             minY = clampInt(minY, ctx.scissor.y0, ctx.scissor.y1); maxY = clampInt(maxY, ctx.scissor.y0, ctx.scissor.y1);
             const float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
             if (std::fabs(denom) < 0.001f) return;
+            {   // 18 Dec 2026 (research #61, black wedges in the 16:9 sky): STQ triangles whose corners have Q of different sign or
+                // Q <= 0 (a corner behind the camera, not clipped by the game). TS2GS_QLOG=n logs n of them with corners;
+                // the count of all such triangles is printed every 600 pictures.
+                static long qLeft = [] { const char *e = std::getenv("TS2GS_QLOG"); return e ? std::atol(e) : -1L; }();
+                if (qLeft >= 0)
+                {   // GS coordinates are 12.4 in 16 bits: a corner the game projected far outside wraps around to the other side.
+                    // Triangles spanning more than half of the 4096 range are counted (and the first ones logged) as "wrapped".
+                    static uint64_t wAll = 0, wBad = 0; static long wLeft = 30, wShown = 0; ++wAll;
+                    const float xs = std::max({v0.x, v1.x, v2.x}) - std::min({v0.x, v1.x, v2.x}), ys = std::max({v0.y, v1.y, v2.y}) - std::min({v0.y, v1.y, v2.y});
+                    if (xs > 2048.f || ys > 2048.f)
+                    {
+                        ++wBad;
+                        if (wLeft > 0) { --wLeft; std::fprintf(stderr, "[wrap] n %ld fst %u tme %u tbp %u psm %u fbp %u raw %.1f,%.1f %.1f,%.1f %.1f,%.1f ofs %d,%d box %d,%d-%d,%d rgba %08x\n",
+                            presentCount(), unsigned(st.prim.fst), unsigned(st.prim.tme), unsigned(ctx.tex0.tbp0), unsigned(ctx.tex0.psm), unsigned(ctx.frame.fbp), v0.x, v0.y, v1.x, v1.y, v2.x, v2.y, ofx, ofy, minX, minY, maxX, maxY, rgba(v0)); }
+                    }
+                    if (presentCount() - wShown >= 600) { wShown = presentCount(); std::fprintf(stderr, "[wrap] picture %ld: triangles %llu, spanning more than half the GS range: %llu\n", presentCount(), (unsigned long long)wAll, (unsigned long long)wBad); }
+                }
+                if (qLeft >= 0 && st.prim.tme && !st.prim.fst)
+                {
+                    static uint64_t qBad = 0, qAll = 0; static long qShown = 0; ++qAll;
+                    const bool bad = !(v0.q > 0.f && v1.q > 0.f && v2.q > 0.f);
+                    if (bad)
+                    {
+                        ++qBad;
+                        if (qLeft > 0) { --qLeft; std::fprintf(stderr, "[qlog] n %ld fbp %u tbp %u psm %u box %d,%d-%d,%d | %.1f,%.1f q %.4g s %.4g t %.4g | %.1f,%.1f q %.4g s %.4g t %.4g | %.1f,%.1f q %.4g s %.4g t %.4g | rgba %08x z %.0f\n",
+                            presentCount(), unsigned(ctx.frame.fbp), unsigned(ctx.tex0.tbp0), unsigned(ctx.tex0.psm), minX, minY, maxX, maxY, fx0, fy0, v0.q, v0.s, v0.t, fx1, fy1, v1.q, v1.s, v1.t, fx2, fy2, v2.q, v2.s, v2.t, rgba(v0), v0.z); }
+                    }
+                    if (presentCount() - qShown >= 600) { qShown = presentCount(); std::fprintf(stderr, "[qlog] picture %ld: STQ triangles %llu, with a corner Q <= 0: %llu\n", presentCount(), (unsigned long long)qAll, (unsigned long long)qBad); }
+                }
+            }
             const float winding = denom < 0.0f ? -1.0f : 1.0f, inv = 1.0f / std::fabs(denom);
             rec[0] = 0; bbox(minX, minY, maxX, maxY);
             const float f[8] = {fx0, fy0, fx1, fy1, fx2, fy2, winding, inv};
@@ -2927,7 +2958,9 @@ private:
         if (hwRtOn && lazyBin()) { m_binLazy = true; return; }
         binOne(rec.data(), tx0, ty0, tx1, ty1, exact);
     }
-    static bool lazyBin() { static const bool on = [] { const char *e = std::getenv("TS2_GS_LAZYBIN"); return !(e && *e == '0'); }(); return on; }
+    // 18 Dec 2026 (j4914 in a match, PC: binning -20 % but submit per primitive unchanged, and the runs with it showed fewer primitives
+    // on the PC AND the Steam Deck, 2 of 2 each: not understood, so off by default until checked). TS2_GS_LAZYBIN=1 = on.
+    static bool lazyBin() { static const bool on = [] { const char *e = std::getenv("TS2_GS_LAZYBIN"); return e && *e == '1'; }(); return on; }
     bool m_binLazy = false;
     void binNow()
     {
