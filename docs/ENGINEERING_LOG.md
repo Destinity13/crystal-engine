@@ -16,6 +16,37 @@ How to read this log: each entry says what was tried, how it was measured and wh
 
 ## 19 Dec 2026
 
+### 🚀 Specialised shaders, part 2: key memory and a warm-up draw (Steam Deck)
+
+**Problem.** On the Deck the variants almost never arrived (job 0130): a fresh variant takes about **18 s** to compile there, the compiler thread ran at low priority next to the game on 4 cores, and only 9 of about 25 were ready in a whole match, under 1 % of the draws used one. And every variant that did arrive caused a **0.2-0.7 s hitch** at its first draw, because the driver builds the final GPU code for the real draw state only then, on the drawing thread.
+
+**Change.**
+1. The compiler thread runs at normal priority.
+2. Key memory: every variant key the game needs is written to a small file (`~/.cache/ts2-recomp/hwspec_keys.txt`). At the next start all of them are queued at once, during menus and loading, so a match has them from its first frame. From the driver's shader cache a variant then takes **22 ms** (median) instead of 18 s.
+3. Warm-up draw: the compiler thread draws each new program once into a tiny target with the same formats (RGBA16F colour, 32-bit float depth, with and without blending). The buffers are zero, so nothing is drawn, but the driver's final compile happens on that thread.
+
+**Measured.** Steam Deck, deathmatch 2x (jobs 0131, 0132):
+
+| | Off | On | Change |
+|---|---|---|---|
+| GPU draw time (2 runs) | 71,840 / 72,416 ms | 61,773 / 62,042 ms | **-14 %** |
+| Lowest fps (2 runs) | 36.0 / 37.7 | 43.7 / 45.6 | **+21 %** |
+| Hitches >100 ms in a match while compiling fresh | 1 + 1 (no warm-up) | 0 + 0 (warm-up) | |
+
+PC at 4x, same build: GPU draw time **20,126 > 16,219 ms (-19.4 %)**, 99.999 % of the draws with their variant, longest frame gap 20 ms while compiling fresh. At 3x on the Deck there was no gain yet (105,322 vs 108,706 ms); that is still open.
+
+### 🐧 Black screen on Linux without libshaderc
+
+A player on Ubuntu 26.04 with an RX 580 got a black screen: the bridge opens its window through Vulkan, and PCSX2's Vulkan device needs `libshaderc_shared.so.1` at run time, which that system did not have (`Failed to load shaderc ... Failed to create GS device`). The engine now checks for it before the start and opens the window through OpenGL when it is missing. Checked with a real window and the library hidden: OpenGL window, 61 pictures per second, 0 repeated.
+
+### ❌ Hardware interpolation: no gain, off
+
+The fragment shader reads the triangle's corners from a buffer for every pixel. Letting the rasterizer interpolate the weights, colour, fog, UV and S/T/Q instead (noperspective varyings, boxes and footprint once per triangle) changed nothing measurable: PC 4x -0.6 %, Deck 2x +2 %, Deck 3x -5 % with 7 % noise between identical runs. The reads come from cache and are not the brake. Kept as a research switch (`TS2_GS_HWVARY=1`), off by default.
+
+### ❌ Radar parts scaled back at wide FOV: off
+
+At FOV 110 the scale-back pushed the 3D HUD parts near the ammo display out of their block (moved packets 1,264 > 114). Off by default (`TS2_RADAR_FOV=1` for research). The oval radar pulse ring it was meant for also shows at FOV 60, so it has another cause.
+
 ### 🚀 Specialised draw shaders, compiled on their own thread (`TS2_GS_HWSPEC=1`, default)
 
 **Problem.** On the Steam Deck the GPU is the limit, and two thirds of its draw time went into texture reads (job 0120: texture reads off = draw time -66 %). The texture filter was not the cause (job 0121: anisotropic and trilinear off changed the draw time by 1-2 %), nor the size of the upscaled copies (-8 %). One single path held it: switching off the upscaled-copy path alone cut the draw time by 32 % (job 0122), the other three texture paths by 1-2 % each. The fragment shader was one big shader for every case (points, lines, sprites, triangles, every texture path, every mode), so the compiler had to keep registers for all of them, few pixel groups fit on the GPU at once, and every texture fetch waited on memory with nothing to hide it.

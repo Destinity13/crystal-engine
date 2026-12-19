@@ -2,6 +2,11 @@
 // at the fragment's own position in PS2 pixels. Coverage and the depth compare come from the hardware.
 // Prepended at build: #version, SSK/HIRES defines, #define HW_FRAG, gs_common.glsl, gs_raster.comp.
 flat in uint v_p;
+#ifdef HW_VARY
+noperspective in vec3 v_w;   // 19 Dec 2026: barycentric weights from the rasterizer (gs_hw_vert.glsl)
+flat in vec4 v_g01;
+flat in vec2 v_g2;
+#endif
 layout(location = 0) out vec4 o_col;
 #ifndef HW_NOZC
 layout(location = 1) out float o_z;   // 17 Dec 2026: depth copy (R32F) for the sync with GS memory
@@ -74,12 +79,17 @@ void main()
 #if defined(HWABL) && HWABL == 1
     SETZ(float(pu(p, 44u)) * u_zs); o_col = vec4(0.5, 0.5, 0.5, 1.0); return;   // research: no shading at all
 #endif
+#ifdef HW_VARY
+    float w0 = v_w.x, w1 = v_w.y, w2 = 1.0 - v_w.x - v_w.y;
+    g_g0 = v_g01.xy; g_g1 = v_g01.zw; g_g2 = v_g2;
+#else
     float w0, w1, w2; baryAt(p, px, py, w0, w1, w2);
     {   // footprint gradients for mipmaps/anisotropic: the weights' change over one PS2 pixel (constant per triangle)
         const float wi = pf(p, 12u) * pf(p, 13u);
         const float fx0 = pf(p, 6u), fy0 = pf(p, 7u), fx1 = pf(p, 8u), fy1 = pf(p, 9u), fx2 = pf(p, 10u), fy2 = pf(p, 11u);
         g_g0 = vec2(fy1 - fy2, fx2 - fx1) * wi; g_g1 = vec2(fy2 - fy0, fx0 - fx2) * wi; g_g2 = -(g_g0 + g_g1);
     }
+#endif
     g_plane = 1u;   // a display sample: the decoded/sharper texture copies, like the sub-pixels of the compute path
     uvec4 c; uint fog; shadeTriangle(p, s, w0, w1, w2, c, fog);
     if ((S(s, 15u) & 4u) != 0u)

@@ -36,6 +36,7 @@
 #include <cctype>
 #include <map>
 #include <unordered_map>
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -114,7 +115,7 @@ inline GlWorkerCtx &glWorkerCtx() { static GlWorkerCtx w; return w; }
 class HwSpecCompiler
 {
 public:
-    struct Done { uint64_t key; GLuint pr; bool ok; std::string log; };
+    struct Done { uint64_t key; GLuint pr; bool ok; std::string log; double ms = 0; };
     bool start()
     {
         if (!glWorkerCtx().makeCurrent) return false;
@@ -137,11 +138,16 @@ private:
     struct Job { uint64_t key; std::string vs, fs; };
     void run()
     {
+        // 19 Dec 2026 (Deck 0130: at nice 10 only 9 of ~25 variants got ready in a whole match, < 1 %% of the draws used one):
+        // normal priority. TS2_GS_HWSPEC_NICE=n sets it lower again (research).
+        if (const char *nv = std::getenv("TS2_GS_HWSPEC_NICE"); nv && *nv)
+        {
 #if defined(_WIN32)
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #else
-        setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+            setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), std::atoi(nv));
 #endif
+        }
         if (!glWorkerCtx().makeCurrent()) { m_broken = true; std::fprintf(stderr, "[ts2gs] shader compiler context failed: specialised shaders off\n"); return; }
         for (;;)
         {
@@ -151,12 +157,14 @@ private:
                 m_cv.wait(l, [this] { return !m_q.empty(); });
                 j = std::move(m_q.front()); m_q.pop_front();
             }
+            const auto t0 = std::chrono::steady_clock::now();
             GLuint sh[2] = {glCreateShader(0x8B31 /* VERTEX */), glCreateShader(0x8B30 /* FRAGMENT */)};
             const std::string src[2] = {"#version 450\n" + j.vs, "#version 450\n" + j.fs};
             for (int i = 0; i < 2; ++i) { const char *c = src[i].c_str(); glShaderSource(sh[i], 1, &c, nullptr); glCompileShader(sh[i]); }
             const GLuint pr = glCreateProgram(); glAttachShader(pr, sh[0]); glAttachShader(pr, sh[1]); glLinkProgram(pr);
             GLint ok = 0; glGetProgramiv(pr, GL_LINK_STATUS, &ok);
-            Done d{j.key, pr, ok != 0, {}};
+            if (ok && warmOn()) warmUp(pr);
+            Done d{j.key, pr, ok != 0, {}, 0};
             if (!ok)
             {
                 char log[4096] = {}; GLint cs = 0; glGetShaderiv(sh[1], GL_COMPILE_STATUS, &cs);
@@ -164,8 +172,34 @@ private:
                 d.log = log;
             }
             glFinish();   // the program is complete before the renderer's context uses it
+            d.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             std::lock_guard<std::mutex> l(m_mx); m_done.push_back(std::move(d));
         }
+    }
+    // 19 Dec 2026 (Deck 0131: every newly ready variant gave a 0.2-0.7 s hitch on the drawing thread at its first draw: the driver
+    // builds the final GPU code for the real draw state only then): one draw here, on this thread, into a tiny target of the same
+    // formats (RGBA16F colour, 32-bit float depth, depth test, with and without blending), so that work happens here. The buffers
+    // are zero: the triangle is degenerate and draws nothing. TS2_GS_HWSPEC_WARM=0 = off.
+    static bool warmOn() { static const bool e = [] { const char *v = std::getenv("TS2_GS_HWSPEC_WARM"); return !(v && *v == '0'); }(); return e; }
+    GLuint m_wFbo = 0, m_wVao = 0, m_wBuf = 0, m_wCol = 0, m_wDep = 0;
+    void warmUp(GLuint pr)
+    {
+        if (!glCreateFramebuffers || !glCreateTextures || !glCreateVertexArrays) return;
+        if (!m_wFbo)
+        {
+            glCreateTextures(0x0DE1, 1, &m_wCol); glTextureStorage2D(m_wCol, 1, 0x881A /* RGBA16F */, 4, 4);
+            glCreateTextures(0x0DE1, 1, &m_wDep); glTextureStorage2D(m_wDep, 1, 0x8CAC /* DEPTH_COMPONENT32F */, 4, 4);
+            glCreateFramebuffers(1, &m_wFbo); glNamedFramebufferTexture(m_wFbo, 0x8CE0, m_wCol, 0); glNamedFramebufferTexture(m_wFbo, 0x8D00, m_wDep, 0);
+            glCreateVertexArrays(1, &m_wVao);
+            glCreateBuffers(1, &m_wBuf); std::vector<uint8_t> z(1u << 16, 0); glNamedBufferData(m_wBuf, GLsizeiptr(z.size()), z.data(), 0x88E4 /* STATIC_DRAW */);
+            for (GLuint b = 0; b <= 16; ++b) glBindBufferBase(0x90D2 /* SHADER_STORAGE */, b, m_wBuf);
+        }
+        glBindFramebuffer(0x8D40, m_wFbo); glViewport(0, 0, 4, 4); glBindVertexArray(m_wVao);
+        glUseProgram(pr);
+        glEnable(0x0B71 /* DEPTH_TEST */); glDepthFunc(0x0206 /* GEQUAL */); glDepthMask(1);
+        glDisablei(0x0BE2, 0); glDrawArrays(4, 0, 3);
+        glEnablei(0x0BE2, 0); glBlendFuncSeparate(0x0302, 0x0303, 1, 0); glDrawArrays(4, 0, 3);
+        glDisablei(0x0BE2, 0); glBindFramebuffer(0x8D40, 0);
     }
     std::thread m_th; std::mutex m_mx; std::condition_variable m_cv; std::deque<Job> m_q; std::deque<Done> m_done; bool m_broken = false;
 };
@@ -413,7 +447,7 @@ public:
     // TS2_GS_HWSPEC=0 = generic only.
     struct HwProg { GLuint pr = 0; bool ready = false, failed = false; GLint first = -1, target = -1, scale = -1, tex = -1, zs = -1, at = -1, fb = -1, rt = -1, rtSz = -1; };
     std::string m_hwVsSrc, m_hwFsHead, m_hwFsBody;
-    std::unordered_map<uint64_t, HwProg> m_hwSpec; HwProg m_hwGen; bool m_hwPar = false; uint32_t m_hwSpecPending = 0; HwSpecCompiler *m_hwSpecC = nullptr;
+    std::unordered_map<uint64_t, HwProg> m_hwSpec; HwProg m_hwGen; bool m_hwPar = false; uint32_t m_hwSpecPending = 0; HwSpecCompiler *m_hwSpecC = nullptr; std::string m_hwSpecFile;
     uint64_t hwSpecDraws = 0, hwSpecGeneric = 0, hwSpecMade = 0, hwSpecFailed = 0;
     static bool hwSpecOn() { static const bool e = [] { const char *v = std::getenv("TS2_GS_HWSPEC"); return !(v && *v == '0'); }(); return e; }
     struct HwZ;
@@ -572,8 +606,9 @@ public:
             {
                 // 18 Dec 2026: early-Z is the default (Deck 2x worst fps +28 %, in-game pictures checked); TS2_GS_HWZ=0 = exact double depth per fragment, 1 = float fma
             static const std::string hwz = [] { const char *e = std::getenv("TS2_GS_HWZ"); const char k = e && *e ? *e : '2'; return (k == '1' || k == '2') ? std::string("#define HWZ ") + k + "\n" : std::string(); }();   // 18 Dec: depth mode, see gs_hw_frag.glsl
-                m_hwVsSrc = hwz + readFile(dir + "/gs_hw_vert.glsl");
-                m_hwFsHead = common + "\n#define HW_FRAG\n#define HW_FBFETCH\n" + hwz + (hwZcopyOn() ? "" : "#define HW_NOZC\n") + (hwTexOn() ? (hwAnisoOn() ? "#define HW_TEX\n#define HW_ANISO\n" : "#define HW_TEX\n") : "") + (std::getenv("TS2_GS_HWABL") ? "#define HWABL " + std::string(std::getenv("TS2_GS_HWABL")) + "\n" : std::string());
+                static const std::string vary = [] { const char *e = std::getenv("TS2_GS_HWVARY"); return (e && *e == '1') ? std::string("#define HW_VARY\n") : std::string(); }();   // 19 Dec 2026: weights from the rasterizer; off by default (PC -0.6 %%, Deck within noise: no gain for the risk)
+                m_hwVsSrc = hwz + vary + readFile(dir + "/gs_hw_vert.glsl");
+                m_hwFsHead = common + "\n#define HW_FRAG\n#define HW_FBFETCH\n" + hwz + vary + (hwZcopyOn() ? "" : "#define HW_NOZC\n") + (hwTexOn() ? (hwAnisoOn() ? "#define HW_TEX\n#define HW_ANISO\n" : "#define HW_TEX\n") : "") + (std::getenv("TS2_GS_HWABL") ? "#define HWABL " + std::string(std::getenv("TS2_GS_HWABL")) + "\n" : std::string());
                 m_hwFsBody = readFile(dir + "/gs_raster.comp") + "\n" + readFile(dir + "/gs_hw_frag.glsl");
                 hwDraw = makeGfxProgram(m_hwVsSrc, m_hwFsHead + m_hwFsBody, "gs_hw_draw");
                 if (hwDraw) { m_hwGen.pr = hwDraw; m_hwGen.ready = true; hwProgLocs(m_hwGen); }
@@ -581,6 +616,27 @@ public:
                 {
                     m_hwSpecC = new HwSpecCompiler();   // lives as long as the process (its thread is detached)
                     if (!m_hwSpecC->start()) { delete m_hwSpecC; m_hwSpecC = nullptr; }
+                    // 19 Dec 2026 (Deck 0130: variants compiled only when first drawn came too late, < 1 %% used): the keys seen in
+                    // earlier runs are kept in a small file and all compiled right at start (menus, loading), so a match has them.
+                    if (m_hwSpecC)
+                    {
+                        const char *xc = std::getenv("XDG_CACHE_HOME"), *hm = std::getenv("HOME"), *la = std::getenv("LOCALAPPDATA");
+                        const std::string dir = (xc && *xc) ? std::string(xc) + "/ts2-recomp" : (hm && *hm) ? std::string(hm) + "/.cache/ts2-recomp" : (la && *la) ? std::string(la) + "/ts2-recomp" : std::string();
+                        if (!dir.empty())
+                        {
+                            std::error_code ec; std::filesystem::create_directories(dir, ec);
+                            m_hwSpecFile = dir + "/hwspec_keys.txt";
+                            std::ifstream f(m_hwSpecFile); std::string ln; uint32_t n = 0;
+                            while (std::getline(f, ln) && n < 512u)
+                            {
+                                const uint64_t k = std::strtoull(ln.c_str(), nullptr, 16);
+                                if (!(k >> 63) || m_hwSpec.count(k)) continue;
+                                m_hwSpec.emplace(k, HwProg{}); ++m_hwSpecPending; ++n;
+                                m_hwSpecC->push(k, m_hwVsSrc, m_hwFsHead + hwSpecDefs(k) + m_hwFsBody);
+                            }
+                            if (n) std::fprintf(stderr, "[ts2gs] specialised draw shaders: %u known from earlier runs, compiling now\n", n);
+                        }
+                    }
                 }
                 std::fprintf(stderr, "[ts2gs] specialised draw shaders: %s\n", !hwSpecOn() ? "off (TS2_GS_HWSPEC=0)" : m_hwSpecC ? "on (own compiler thread)" : "off (no second GL context)");
                 // 17 Dec: anti-aliasing setting = real multisampling of the hardware targets (edges smoothed by the GPU, the
@@ -1139,6 +1195,7 @@ public:
         body += "\n";
         std::snprintf(b, sizeof b, "#define SPEC_HWTEX %uu\n#define SPEC_RTTEX %uu\n#define SPEC_FBREAD %uu\n#define HWK_MASK %u\n",
                       unsigned((k >> 56) & 1u), unsigned((k >> 57) & 1u), unsigned((k >> 58) & 1u), unsigned((k >> 59) & 15u));
+        if (const char *salt = std::getenv("TS2_GS_HWSPEC_SALT")) { body += "// salt "; body += salt; body += "\n"; }   // tests: force fresh compiles
         return body + b;
     }
     // the program for this draw: the ready variant, else the generic one (a missing variant starts compiling in the background)
@@ -1157,6 +1214,7 @@ public:
                 continue;
             }
             h.ready = true; hwProgLocs(h); ++hwSpecMade;
+            if (hwSpecMade <= 40u && std::getenv("TS2_GS_STATS")) std::fprintf(stderr, "[hwspec] variant %llu ready after %.0f ms compile\n", (unsigned long long)hwSpecMade, d.ms);
         }
     }
     // the program for this draw: the ready variant, else the generic one (a missing variant is queued for the compiler thread)
@@ -1166,8 +1224,9 @@ public:
         auto it = m_hwSpec.find(key);
         if (it == m_hwSpec.end())
         {
-            if (m_hwSpecPending >= 16u || m_hwSpec.size() >= 1024u) { ++hwSpecGeneric; return m_hwGen; }
+            if (m_hwSpecPending >= 600u || m_hwSpec.size() >= 1024u) { ++hwSpecGeneric; return m_hwGen; }
             m_hwSpec.emplace(key, HwProg{}); ++m_hwSpecPending; ++hwSpecGeneric;
+            if (!m_hwSpecFile.empty()) if (std::FILE *kf = std::fopen(m_hwSpecFile.c_str(), "a")) { std::fprintf(kf, "%016llx\n", (unsigned long long)key); std::fclose(kf); }
             m_hwSpecC->push(key, m_hwVsSrc, m_hwFsHead + hwSpecDefs(key) + m_hwFsBody);
             return m_hwGen;
         }

@@ -664,6 +664,14 @@ bool zEarlyFail(uint s, PixLoc L, uint z)
 }
 
 // colour and fog of a triangle at barycentrics w (exactly the CPU renderer's arithmetic)
+#if defined(HW_FRAG) && defined(HW_VARY)
+#define HWV 1   // 19 Dec 2026, step 2: interpolated by the rasterizer (gs_hw_vert.glsl), the corners are not read per pixel
+noperspective in vec4 v_col;
+noperspective in vec4 v_stqf;
+noperspective in vec2 v_uv;
+flat in vec4 v_uvBox, v_stqBox, v_dST;
+flat in vec2 v_dQ;
+#endif
 void shadeTriangle(uint p, uint s, float w0, float w1, float w2, out uvec4 c, out uint fogOut)
 {
     uint flags = S(s, 15u);
@@ -673,40 +681,73 @@ void shadeTriangle(uint p, uint s, float w0, float w1, float w2, out uvec4 c, ou
 #if defined(ABLATE) && ABLATE == 9
     flags &= ~2u;   // research: no texture at all
 #endif
+#ifdef HWV
+    if ((flags & 1u) != 0u) c = uvec4(clamp(ivec4(v_col), 0, 255)); else c = unpackC(pu(p, 22u));
+    if (false) {
+        uvec4 c0 = uvec4(0u), c1 = uvec4(0u), c2 = uvec4(0u);
+#else
     uvec4 c0 = unpackC(pu(p, 20u)), c1 = unpackC(pu(p, 21u)), c2 = unpackC(pu(p, 22u));
     if ((flags & 1u) != 0u) {
+#endif
         precise vec4 a = vec4(c0) * w0; precise vec4 b = vec4(c1) * w1; precise vec4 d = vec4(c2) * w2;
         precise vec4 sum = (a + b) + d;
         c = uvec4(clamp(ivec4(sum), 0, 255));
+#ifdef HWV
+    }
+#else
     } else c = c2;
+#endif
     if ((flags & 2u) != 0u) {
         uint texel;
         if ((flags & 16u) != 0u) {
+#ifdef HWV
+            float uu = v_uv.x, vv = v_uv.y;
+#else
             uint uv0 = pu(p, 33u), uv1 = pu(p, 34u), uv2 = pu(p, 35u);
             precise float uu = (float(uv0 & 0xFFFFu) * w0 + float(uv1 & 0xFFFFu) * w1) + float(uv2 & 0xFFFFu) * w2;
             precise float vv = (float(uv0 >> 16) * w0 + float(uv1 >> 16) * w1) + float(uv2 >> 16) * w2;
+#endif
 #if defined(HIRES) && !defined(NO_UVCLAMP)
             if (g_plane != 0u)
             {   // 13 Dec (lines/seams at 2x-4x, "white stripes"): a sub-pixel at the very edge of a primitive filtered half a
                 // texel past the primitive's own texture area (the neighbour texel, or the far side when it wraps); the PS2
                 // pixel centre never got that close. Sub-pixels keep half a texel inside the vertex texture range (the
                 // idea of PCSX2's sprite rounding/texture offset fixes). Sample 0 stays exact.
+#ifdef HWV
+                const float u0 = v_uvBox.x, u1 = v_uvBox.y, v0 = v_uvBox.z, v1 = v_uvBox.w;
+#else
                 const vec3 us = vec3(float(uv0 & 0xFFFFu), float(uv1 & 0xFFFFu), float(uv2 & 0xFFFFu));
                 const vec3 vs = vec3(float(uv0 >> 16), float(uv1 >> 16), float(uv2 >> 16));
                 const float u0 = min(us.x, min(us.y, us.z)), u1 = max(us.x, max(us.y, us.z));
                 const float v0 = min(vs.x, min(vs.y, vs.z)), v1 = max(vs.x, max(vs.y, vs.z));
+#endif
                 if (u1 - u0 > 16.0) uu = clamp(uu, u0 + 8.0, u1 - 8.0);
                 if (v1 - v0 > 16.0) vv = clamp(vv, v0 + 8.0, v1 - 8.0);
             }
 #endif
             texel = sampleTexture(s, 0.0, 0.0, 1.0, uint(int(uu)) & 0xFFFFu, uint(int(vv)) & 0xFFFFu);
         } else {
+#ifdef HWV
+            float is = v_stqf.x, it = v_stqf.y, iq = v_stqf.z;
+#else
             precise float is = (pf(p, 24u) * w0 + pf(p, 27u) * w1) + pf(p, 30u) * w2;
             precise float it = (pf(p, 25u) * w0 + pf(p, 28u) * w1) + pf(p, 31u) * w2;
             precise float iq = (pf(p, 26u) * w0 + pf(p, 29u) * w1) + pf(p, 32u) * w2;
+#endif
 #if defined(HIRES) && !defined(NO_UVCLAMP)
             if (g_plane != 0u && abs(iq) > 1.0e-20)
             {   // the same half-texel limit for S/T/Q textures (normalised coordinates, per-vertex S/Q and T/Q)
+#ifdef HWV
+                if (v_stqBox.y > v_stqBox.x || v_stqBox.w > v_stqBox.z)
+                {
+                    const float hu = 0.5 / float(S(s, 29u)), hv = 0.5 / float(S(s, 30u));
+                    const float a0 = v_stqBox.x, a1 = v_stqBox.y, b0 = v_stqBox.z, b1 = v_stqBox.w;
+                    float uq = is / iq, vq = it / iq;
+                    if (a1 - a0 > 4.0 * hu) uq = clamp(uq, a0 + hu, a1 - hu);
+                    if (b1 - b0 > 4.0 * hv) vq = clamp(vq, b0 + hv, b1 - hv);
+                    is = uq * iq; it = vq * iq;
+                }
+#else
                 const vec3 q3 = vec3(pf(p, 26u), pf(p, 29u), pf(p, 32u));
                 if (all(greaterThan(abs(q3), vec3(1.0e-20))))
                 {
@@ -719,14 +760,19 @@ void shadeTriangle(uint p, uint s, float w0, float w1, float w2, out uvec4 c, ou
                     if (b1 - b0 > 4.0 * hv) vq = clamp(vq, b0 + hv, b1 - hv);
                     is = uq * iq; it = vq * iq;
                 }
+#endif
             }
 #endif
 #ifdef HIRES
             if (g_plane != 0u && (S(s, 40u) != 0u || (S(s, 41u) & 1u) != 0u))
             {   // 13 Dec: footprint for mipmaps/anisotropic: d(S/Q)/dx = (dS*Q - S*dQ)/Q^2, times the texture size, per display pixel
+#ifdef HWV
+                const vec2 dS = v_dST.xy, dT = v_dST.zw, dQ = v_dQ;
+#else
                 const vec2 dS = pf(p, 24u) * g_g0 + pf(p, 27u) * g_g1 + pf(p, 30u) * g_g2;
                 const vec2 dT = pf(p, 25u) * g_g0 + pf(p, 28u) * g_g1 + pf(p, 31u) * g_g2;
                 const vec2 dQ = pf(p, 26u) * g_g0 + pf(p, 29u) * g_g1 + pf(p, 32u) * g_g2;
+#endif
                 const float q2 = max(iq * iq, 1.0e-12), tw = float(S(s, 29u)), th = float(S(s, 30u)), k = 1.0 / float(HIRES);
                 const vec2 dU = (dS * iq - is * dQ) / q2 * tw * k, dV = (dT * iq - it * dQ) / q2 * th * k;
                 g_dx = vec2(dU.x, dV.x); g_dy = vec2(dU.y, dV.y); g_grad = true;
@@ -737,8 +783,12 @@ void shadeTriangle(uint p, uint s, float w0, float w1, float w2, out uvec4 c, ou
         }
         c = combineTexture(s, c, texel);
     }
+#ifdef HWV
+    const float ff = v_stqf.w;
+#else
     uint fg = pu(p, 23u);
     precise float ff = (float(fg & 0xFFu) * w0 + float((fg >> 8) & 0xFFu) * w1) + float((fg >> 16) & 0xFFu) * w2;
+#endif
     fogOut = uint(clampU8(int(ff)));
 }
 
