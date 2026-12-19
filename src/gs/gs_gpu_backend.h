@@ -28,6 +28,7 @@
 #endif
 #include <variant>
 #include <atomic>
+#include <cmath>
 #include <memory>
 #include <array>
 #include <chrono>
@@ -309,7 +310,9 @@ public:
                 {
                     using clk = std::chrono::steady_clock; static clk::time_point last = clk::now(), since = clk::now();
                     static double worst = 0, r0 = 0, s0 = 0, f0 = 0; static uint64_t n = 0, p0 = 0, pr0 = 0, w0[4] = {0, 0, 0, 0}, fb0 = 0, fj0 = 0, e10 = 0;
-                    const clk::time_point now = clk::now(); worst = std::max(worst, std::chrono::duration<double, std::milli>(now - last).count()); last = now; ++n;
+                    const clk::time_point now = clk::now(); const double gapMs = std::chrono::duration<double, std::milli>(now - last).count(); worst = std::max(worst, gapMs); last = now; ++n;
+                    // 19 Dec 2026 (user: micro hitches, stuttering mouse): count the long frames themselves, not only the worst one
+                    static uint64_t g18 = 0, g25 = 0, g34 = 0; if (gapMs > 17.5) ++g18; if (gapMs > 25.0) ++g25; if (gapMs > 34.0) ++g34;
                     if (now - since >= std::chrono::seconds(1))
                     {
                         static const bool gq = [] { const char *e = std::getenv("TS2_GS_STATS"); return e && e[0] == '2'; }();
@@ -330,6 +333,7 @@ public:
                         std::fprintf(stderr, "[ts2gs] frames %llu | per frame: gpu ops %.2f ms, gpu raster %.2f ms, passes %.1f, prims %.0f, cpu submit %.2f ms, cpu flush %.2f ms | worst gap %.1f ms\n",
                                      (unsigned long long)n, (gOps - o0) / double(n), (m_gpu.gpuRasterMs - r0) / double(n), double(m_gpu.passes - p0) / double(n), double(m_gpu.prims - pr0) / double(n),
                                      (m_gpu.cpuSubmitMs - s0) / double(n), (m_gpu.cpuFlushMs - f0) / double(n), worst);
+                        std::fprintf(stderr, "[ts2gs] frame gaps: >17.5 ms %llu, >25 ms %llu, >34 ms %llu\n", (unsigned long long)g18, (unsigned long long)g25, (unsigned long long)g34); g18 = g25 = g34 = 0;
                         { static uint64_t kd0 = 0; const uint64_t kd = m_koopDropped.load(); if (kd != kd0) std::fprintf(stderr, "[ts2gs]   hidden co-op view primitives dropped per frame: %.0f\n", double(kd - kd0) / double(n)); kd0 = kd; }
                         std::fprintf(stderr, "[ts2gs]   pass ends per frame: reads drawn %.1f, draws over read %.1f, alias %.1f, memory ops %.1f, feedback prims %.1f (batched %.1f), 1:1 redraws %.1f\n",
                                      double(m_gpu.flushWhy[0] - w0[0]) / double(n), double(m_gpu.flushWhy[1] - w0[1]) / double(n), double(m_gpu.flushWhy[2] - w0[2]) / double(n),
@@ -381,6 +385,19 @@ public:
                             if (da && sw && sh)
                             {
                                 ts2gs::sharedReadyFn()(m_shSlot, int(sw), int(sh));
+                                {   // 19 Dec 2026 (user: flicker, stuttering mouse on a 240 Hz screen): TS2_GS_STATS counts the hand-overs to the
+                                    // window here (zero copy): gaps between them over 17.5 / 20 / 34 ms, and the spread around 16.67 ms
+                                    static const bool pst = std::getenv("TS2_GS_STATS") != nullptr;
+                                    if (pst)
+                                    {
+                                        using clk = std::chrono::steady_clock; static clk::time_point prev = clk::now(), since = clk::now();
+                                        static uint64_t n = 0, g18 = 0, g20 = 0, g34 = 0, e1 = 0; static double mx = 0;
+                                        const clk::time_point t = clk::now(); const double g = std::chrono::duration<double, std::milli>(t - prev).count(); prev = t;
+                                        ++n; if (g > 17.5) ++g18; if (g > 20.0) ++g20; if (g > 34.0) ++g34; if (std::fabs(g - 16.667) > 1.0) ++e1; mx = std::max(mx, g);
+                                        if (t - since >= std::chrono::seconds(1))
+                                        { std::fprintf(stderr, "[present] shown %llu, identical to the previous 0, late wake-ups %llu (hand-over gaps >17.5 ms %llu, >34 ms %llu, off 16.7 by >1 ms %llu, max %.1f ms)\n", (unsigned long long)n, (unsigned long long)g20, (unsigned long long)g18, (unsigned long long)g34, (unsigned long long)e1, mx); n = g18 = g20 = g34 = e1 = 0; mx = 0; since = t; }
+                                    }
+                                }
                                 directOn().store(true);
                                 lastShownMs().store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
                             }

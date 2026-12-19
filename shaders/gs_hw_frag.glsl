@@ -6,13 +6,18 @@ layout(location = 0) out vec4 o_col;
 #ifndef HW_NOZC
 layout(location = 1) out float o_z;   // 17 Dec 2026: depth copy (R32F) for the sync with GS memory
 #endif
+#ifndef HW_FBFETCH
 uniform float u_scale;    // N (real resolution factor)
+#endif
 uniform uint u_atMode;    // 17 Dec: 0 alpha test as the GS (fail = keep nothing), 1 passing fragments only, 2 failing only
 uniform float u_zs;       // 2^-24 for 24-bit depth (exact in a float), 2^-32 for 32-bit
 // 18 Dec 2026 (Deck 2x: GPU busy 90 %, draw 8.4 ms per frame): TS2_GS_HWZ=2 takes the depth from the vertex stage (linear in screen
 // space like the GS, no perspective) and never writes gl_FragDepth, so the GPU tests depth before shading (early-Z) and covered
 // fragments cost nothing. TS2_GS_HWZ=1: per-fragment depth in float with fma instead of double (doubles: 1/16 speed on AMD, 1/64 on
 // RTX 30). 0 = exact double depth per fragment (as before).
+#ifndef HWK_MASK
+#define HWK_MASK 15   // 19 Dec 2026: primitive kinds in this draw (1 triangle, 2 sprite, 4 point, 8 line); specialised shaders get only theirs
+#endif
 #if defined(HW_NOZC) && defined(HWZ) && HWZ == 2
 #define SETZ(v)
 #elif defined(HW_NOZC)
@@ -28,10 +33,10 @@ void main()
     const float px = gl_FragCoord.x / u_scale, py = gl_FragCoord.y / u_scale;
     const int ix = int(floor(px)), iy = int(floor(py));
     if (ix < int(S(s, 7u)) || ix > int(S(s, 8u)) || iy < int(S(s, 9u)) || iy > int(S(s, 10u))) discard;   // GS scissor
-    if (pu(p, 0u) >= 2u)
+    if ((HWK_MASK & 12) != 0 && ((HWK_MASK & 3) == 0 || pu(p, 0u) >= 2u))
     {   // 17 Dec 2026: point (flat) or line (kind 3: position along the major axis at this fragment, smooth at full resolution)
         uvec4 c; uint z, fog;
-        if (pu(p, 0u) == 3u)
+        if ((HWK_MASK & 8) != 0 && ((HWK_MASK & 4) == 0 || pu(p, 0u) == 3u))
         {
             const vec2 a = vec2(float(int(pf(p, 6u))), float(int(pf(p, 7u)))) + 0.5, b = vec2(float(int(pf(p, 8u))), float(int(pf(p, 9u)))) + 0.5;
             const vec2 d = b - a;
@@ -49,7 +54,7 @@ void main()
         o_col = vec4(vec3(c.rgb) / 255.0, float(c.a) / 128.0);
         return;
     }
-    if (pu(p, 0u) != 0u)
+    if ((HWK_MASK & 2) != 0 && ((HWK_MASK & 1) == 0 || pu(p, 0u) != 0u))
     {   // 17 Dec 2026 (step 3): sprite, sampled at the fragment's own spot inside the PS2 pixel like the compute sub-pixels
         g_plane = 1u;
         uvec4 c; uint z, fog; spriteColorAt(p, s, ix, iy, vec2(px - float(ix), py - float(iy)), c, z, fog);
@@ -63,6 +68,9 @@ void main()
         o_col = vec4(vec3(c.rgb) / 255.0, float(c.a) / 128.0);
         return;
     }
+#if (HWK_MASK & 1) == 0
+    discard;   // not reached: this variant has no triangles
+#else
 #if defined(HWABL) && HWABL == 1
     SETZ(float(pu(p, 44u)) * u_zs); o_col = vec4(0.5, 0.5, 0.5, 1.0); return;   // research: no shading at all
 #endif
@@ -82,4 +90,5 @@ void main()
     { const bool ap = alphaPass(S(s, 11u), c.a); if (u_atMode == 1u ? !ap : u_atMode == 2u ? ap : (!ap && ((S(s, 11u) >> 12) & 3u) == 0u)) discard; }   // alpha test
     SETZ(float(zAt(p, w0, w1, w2)) * u_zs);
     o_col = vec4(vec3(c.rgb) / 255.0, float(c.a) / 128.0);   // GS alpha: 0x80 = 1.0 (blend factors use it unclamped on a float target)
+#endif
 }

@@ -19,7 +19,11 @@ float pf(uint p, uint i) { return uintBitsToFloat(prim[p * PS + i]); }
 int pi(uint p, uint i) { return int(prim[p * PS + i]); }
 uint pu(uint p, uint i) { return prim[p * PS + i]; }
 double pd(uint p, uint i) { return packDouble2x32(uvec2(prim[p * PS + i], prim[p * PS + i + 1u])); }
+#ifdef HW_SPEC   // 19 Dec 2026: specialised draw shader (ts2gs_core.h hwSpecDefs): the state's mode bits are constants here
+uint S(uint s, uint i) { const uint v = st[s * SS + i]; HW_SPEC_BODY return v; }
+#else
 uint S(uint s, uint i) { return st[s * SS + i]; }
+#endif
 
 uint applyTexa(uint s, uint psm, uint texel)
 {
@@ -186,7 +190,11 @@ vec4 lvSample(uint base0, uint RW, uint RH, uint F, float lod, bool tril, float 
 #ifdef HW_TEX
 // 17 Dec 2026, new own renderer step 2: the same copy as a real GPU texture (ts2gs_core.h hwTexFor), filtered by the hardware
 layout(binding = 0) uniform sampler2D u_tex;
+#ifdef SPEC_HWTEX
+const uint u_hwTex = SPEC_HWTEX;
+#else
 uniform uint u_hwTex;
+#endif
 #endif
 uint sampleHi(uint s, float texUf, float texVf, uint clo, uint chi, uint wu, uint wv)
 {
@@ -446,8 +454,21 @@ uint sampleTextureFast(uint s, float ss, float tt, float q, uint u, uint v)
 
 #ifdef HW_FBFETCH   // OpenGL hardware path only (ts2gs_core.h defines it; not the Vulkan SPIR-V build)
 // 18 Dec 2026 night: screen-effect strips that read exactly their own pixel take it from the colour target (texture barrier, ts2gs_core.h)
+#ifdef SPEC_FBREAD
+const uint u_fbRead = SPEC_FBREAD;
+#else
 uniform uint u_fbRead;
+#endif
 layout(binding = 2) uniform sampler2D u_fb;
+// 19 Dec 2026 night: a texture that is one of the colour targets, read straight from it (ts2gs_core.h hwRtTexFind)
+#ifdef SPEC_RTTEX
+const uint u_rtTex = SPEC_RTTEX;
+#else
+uniform uint u_rtTex;
+#endif
+uniform float u_scale;   // N, declared here for the target texture (gs_hw_frag.glsl skips its own then)
+uniform vec2 u_rtSz;      // that target's size in PS2 pixels (the texture covers it at the target's resolution factor)
+layout(binding = 3) uniform sampler2D u_rt;
 #endif
 uint sampleTexture(uint s, float ss, float tt, float q, uint u, uint v)
 {
@@ -455,6 +476,19 @@ uint sampleTexture(uint s, float ss, float tt, float q, uint u, uint v)
     if (u_fbRead != 0u)
     {
         const uvec4 t = uvec4(clamp(round(texelFetch(u_fb, ivec2(gl_FragCoord.xy), 0) * vec4(255.0, 255.0, 255.0, 128.0)), 0.0, 255.0));
+        return applyTexa(s, S(s, 20u), t.x | (t.y << 8) | (t.z << 16) | (t.w << 24));
+    }
+    if (u_rtTex != 0u)
+    {
+        float tu, tv;
+        if ((S(s, 15u) & 16u) != 0u) { tu = float(u) / 16.0; tv = float(v) / 16.0; }
+        else { const float iq = 1.0 / fabsQ(q); tu = ss * iq * float(S(s, 29u)); tv = tt * iq * float(S(s, 30u)); }
+        const uint clo = S(s, 26u), chi = S(s, 27u), wu = clo & 3u, wv = (clo >> 2) & 3u;
+        const float tw = float(S(s, 29u)), th = float(S(s, 30u)), e = 0.5 / max(u_scale, 1.0);
+        if (wu == 0u) tu = tu - tw * floor(tu / tw); else if (wu == 1u) tu = clamp(tu, e, tw - e); else tu = clamp(tu, float((clo >> 4) & 0x3FFu) + e, float((clo >> 14) & 0x3FFu) + 1.0 - e);
+        if (wv == 0u) tv = tv - th * floor(tv / th); else if (wv == 1u) tv = clamp(tv, e, th - e); else tv = clamp(tv, float((clo >> 24) | ((chi & 3u) << 8)) + e, float((chi >> 2) & 0x3FFu) + 1.0 - e);
+        const vec4 f = texLinear(s) ? textureLod(u_rt, vec2(tu, tv) / u_rtSz, 0.0) : texelFetch(u_rt, ivec2(floor(vec2(tu, tv) * u_scale)), 0);
+        const uvec4 t = uvec4(clamp(round(f * vec4(255.0, 255.0, 255.0, 128.0)), 0.0, 255.0));
         return applyTexa(s, S(s, 20u), t.x | (t.y << 8) | (t.z << 16) | (t.w << 24));
     }
 #endif

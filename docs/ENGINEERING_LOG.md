@@ -14,6 +14,65 @@ How to read this log: each entry says what was tried, how it was measured and wh
 
 ---
 
+## 19 Dec 2026
+
+### 🚀 Specialised draw shaders, compiled on their own thread (`TS2_GS_HWSPEC=1`, default)
+
+**Problem.** On the Steam Deck the GPU is the limit, and two thirds of its draw time went into texture reads (job 0120: texture reads off = draw time -66 %). The texture filter was not the cause (job 0121: anisotropic and trilinear off changed the draw time by 1-2 %), nor the size of the upscaled copies (-8 %). One single path held it: switching off the upscaled-copy path alone cut the draw time by 32 % (job 0122), the other three texture paths by 1-2 % each. The fragment shader was one big shader for every case (points, lines, sprites, triangles, every texture path, every mode), so the compiler had to keep registers for all of them, few pixel groups fit on the GPU at once, and every texture fetch waited on memory with nothing to hide it.
+
+**Change.** Like PCSX2's hardware renderer: one shader variant per draw state. The mode bits of the state (primitive kinds in the draw, texture format and function, filter, wrap mode, alpha test and fail mode, fog, which texture path) become constants, the compiler drops everything the state cannot reach. Addresses, sizes, colours and the alpha reference stay read from the state buffer, so a level needs only a few dozen variants (38 in a full deathmatch).
+
+**First try missed.** Compiling the variants on the drawing thread took the 4x deathmatch from **61.7 to 38.5 fps**: the driver compiles only the back end in the background, reading the large source still happens on the calling thread. Now a second OpenGL context that shares objects with the renderer's (EGL on Linux, WGL on Windows) lives on its own low-priority thread, compiles and links there, and hands over finished programs. The drawing thread never compiles. Until a variant is ready the generic shader draws, so the picture is the same from the first frame. No second context = generic shader only.
+
+**Measured.** PC, deathmatch, same build, on vs off:
+
+| | Off | On | Change |
+|---|---|---|---|
+| GPU draw time, 4x (2 runs) | 20,094 ms | 17,845 / 17,810 ms | **-11.3 %** |
+| GPU draw time, 2x | 5,559 ms | 5,116 ms | **-8.0 %** |
+| fps, 4x | 61.72 | 61.60 / 61.65 | same |
+| Draws with a variant, 4x | | 99 % | 38 made, 0 failed |
+
+At 2x only 64 % of the draws had their variant yet, because everything was compiled fresh in that run; the driver's shader cache keeps them for the next start. Same frames on and off: same picture, differences only in animated parts (scrolling digits, radar pulse).
+
+Steam Deck, deathmatch at 2x, same build, on vs off (job 0128):
+
+| | Off | On | Change |
+|---|---|---|---|
+| GPU draw time, run 1 | 73,804 ms | 68,183 ms | **-7.6 %** |
+| GPU draw time, run 2 | 74,011 ms | 69,405 ms | **-6.2 %** |
+| Lowest fps, run 1 | 37.2 | 46.1 | +24 % |
+
+At 3x on the Deck only 9 of 23 variants were ready within the run: the compiler thread is slow there on a first start without a shader cache, so there was no gain yet. Honest verdict: a solid step, no hitches, but not the big jump. The bigger brake stays: the fragment shader still reads every triangle's data from memory per pixel instead of letting the hardware interpolate it. That is the next big rebuild.
+
+### 🎯 Field of view up to 120, weapon at its normal size
+
+The rifle and other weapons were sometimes tiny or stretched at a wide field of view. The weapon matrix is double-buffered and read by the VU1 thread later than the camera hook ran, so restoring it after the draw raced with that thread. The scaled matrix is now kept and marked, so it is never scaled twice. FOV 120: rifle right in **9 of 9** frames (old code: stretched in 2 of 9). The menu slider is back on, range 60-120; online co-op keeps 60 for everyone.
+
+### 🎯 Display sync was off in every release, now really on
+
+The port has a "sync to host refresh rate" like PCSX2: with V-Sync the game's VBlank follows the display, so no frame is shown twice or dropped every few seconds. Two bugs kept it off for every player:
+
+1. The launcher sets `PS2X_VBLANK_AUTO=1` (the game picks NTSC 59.94 / PAL 50 itself), and that switch turned the host sync off completely. Now the game's own rate is the base and the display's multiple replaces it.
+2. The native Wayland window never reported the display's refresh rate (it said 0 Hz). The bridge now asks SDL for the current mode of the display the window is on.
+
+Whole multiples count too: on a 240 Hz screen every game frame stays exactly 4 refreshes (240 / 4), on 120 Hz exactly 2. Measured on a KDE Wayland desktop with a 240 Hz screen: before `display reported 0.000 Hz -> own clock`, after `display reported 239.990 Hz -> VBlank synced 16667 us`. Lockstep co-op keeps the game's own rate on every PC. A start line in the log now always says which one is active.
+
+### ❌ Stream ring: a fence bug, now off by default
+
+The upload ring waited on the oldest fence instead of the newest one that overlaps, so under load a slot could be overwritten while the GPU still read it. Fixed, but the ring brought no measurable gain, so it is off by default (`TS2_GS_STREAM=1` turns it on).
+
+### ❌ Misses tonight, written up
+
+| Idea | Result |
+|---|---|
+| render-target textures read straight from the colour target | 0 uses in a match: kept, harmless, no gain |
+| write pending drawing back before odd primitives | did not remove the garbage, sync time 5.9 > 14.1 s: off |
+| split passes off on the Deck | 33 % slower |
+| anisotropic / trilinear off on the Deck | 1-2 %: the filter is not the brake |
+
+---
+
 ## 18 Dec 2026
 
 ### 🆚 Where we stand against the emulator (Steam Deck)
