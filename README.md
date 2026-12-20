@@ -7,7 +7,7 @@ The graphics heart of [Crystal Cut](https://github.com/Destinity13/TimeSplitters
 
 [![License](https://img.shields.io/badge/license-GPL--3.0-green?style=for-the-badge)](LICENSE)
 [![OpenGL](https://img.shields.io/badge/OpenGL-4.5-5586a4?style=for-the-badge&logo=opengl&logoColor=white)](#requirements)
-[![Ships in](https://img.shields.io/badge/ships%20in-Crystal%20Cut%201.6%20Beta%202c-e05d44?style=for-the-badge)](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.0-beta2c)
+[![Ships in](https://img.shields.io/badge/ships%20in-Crystal%20Cut%201.6-e05d44?style=for-the-badge)](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.0)
 [![Discord](https://img.shields.io/badge/Discord-join%20us-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/2pG9a8HNSh)
 
 [What it is](#what-it-is) · [Latest](#latest) · [Numbers](#numbers) · [Engineering log](docs/ENGINEERING_LOG.md) · [How it works](#how-it-works) · [Inside the code](#inside-the-code) · [Roadmap](#roadmap) · [Credits](#credits)
@@ -15,7 +15,7 @@ The graphics heart of [Crystal Cut](https://github.com/Destinity13/TimeSplitters
 </div>
 
 > [!IMPORTANT]
-> **Crystal Engine is in production.** It draws every frame of [Crystal Cut 1.6 Beta 2c](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.0-beta2c) on Windows, Linux and the Steam Deck. This repository is its home from now on: the renderer, its shaders, the tools around it, and the plan to grow it into a complete toolkit for native PS2 ports.
+> **Crystal Engine is released.** Since 20 December 2026 it draws every frame of [Crystal Cut 1.6](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.0), the normal version for everyone, on Windows, Linux and the Steam Deck. The PCSX2 GS is gone from the port. This repository is its home from now on: the renderer, its shaders, the tools around it, and the plan to grow it into a complete toolkit for native PS2 ports.
 
 ## What it is
 
@@ -35,7 +35,15 @@ Most PS2 recomps borrow an emulator's GS for that. It works, but it's a black bo
 
 ## Latest
 
-> **18 Dec 2026** · full details, misses included: [Engineering log](docs/ENGINEERING_LOG.md)
+> **20 Dec 2026** · full details, misses included: [Engineering log](docs/ENGINEERING_LOG.md)
+
+**Shipped in Crystal Cut 1.6.** The first stable release with Crystal Engine as the only renderer. Full package test 35 of 35 on exactly the released packages: every resolution from 1x to 4x on OpenGL plus Vulkan output at 61.7 fps with 100 % of the picture, 144 Hz, effects, Online+, MapMaker.
+
+**The micro stutter was not the renderer.** Players still felt stutter in 1.6 Beta 2g, so we measured it build by build. Turning parts of the renderer off one at a time changed nothing (7.5 to 9.1 % slow frames either way), and even the old PCSX2 GS showed 7.6 %. A bisect over the runtime builds found it: a checkpoint shortcut from 17 December let timers and interrupts arrive up to a batch late. Removed: Siberia slow frames **7.5 % > 0.1 %**.
+
+**FOV and the world:** at wide angles the game's own room visibility cut rocks and walls. Scaling the portal test with the field of view closed one gap and broke another (the Siberia dam), so the FOV slider is held back for 1.6 and the room visibility is the next research topic.
+
+> **18 Dec 2026**
 
 <img src="docs/img/vs-pcsx2-steam-deck.svg" width="100%" alt="Crystal Engine vs PCSX2 GS on the Steam Deck">
 
@@ -145,6 +153,9 @@ Every knob is an environment switch (`TS2_GS_*`), so every change can be measure
 - [x] early-Z on the hardware path: Steam Deck worst fps +28 % (switch, default after the full test)
 - [x] build and test on the Steam Deck with the package's own Zig toolchain
 - [x] black wedges in the 16:9 sky (issue #61): found in the radar rule of the HUD squeeze, fixed, 5.7 % > 1.3 % black
+- [x] specialised draw shaders on their own compiler thread, remembered between starts, warm-up draw: PC -19 %, Steam Deck 2x -14 %
+- [x] released as the only renderer of Crystal Cut 1.6
+- [ ] room visibility at wide field of view (portal culling uses the game's 60 degree scale)
 - [ ] primitive setup and the per-frame GS download on the CPU side
 - [ ] zero copy on Windows (shared GPU memory through Win32 handles, like Linux already does)
 - [ ] self-reading effects (radar, screen effects) on the hardware path through texture copies

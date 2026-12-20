@@ -14,6 +14,41 @@ How to read this log: each entry says what was tried, how it was measured and wh
 
 ---
 
+## 20 Dec 2026
+
+### 🚀 Released: Crystal Cut 1.6
+
+Crystal Engine is the only renderer of the [1.6 release](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.0) (latest, launcher update for everyone). The full package test ran on exactly the released Linux package: 35 of 35, every resolution 1x to 4x on OpenGL and Vulkan output at 61.7 fps with 100 % of the picture visible, 144 Hz on both, effects, Online+, MapMaker. The Steam Deck run of the release package is still open (the Deck was offline during the release, it follows).
+
+### 🔍 Micro stutter: not the renderer
+
+**Problem.** After Beta 2g players reported a choppy mouse and stutter.
+
+**Measured.** Siberia story route, slow frames = game frames that needed 2 or more VBlanks. Turning renderer parts off one at a time (job 5037): base 9.1 %, without the hardware path 8.9 %, without frame fetch 7.8 %, without specialised shaders 7.8 %, without late display lists 7.5 %, and the old PCSX2 GS 7.6 %. The renderer was ruled out.
+
+**Bisect over runtime builds** (job 5038, PCSX2 GS, FOV 60):
+
+| Build | 1150 | 1225 | 1231 | 1232 | **1233** | 1235 | 1243 | 1262 |
+|---|---|---|---|---|---|---|---|---|
+| Slow frames | 0.1 % | 0.1 % | 0.1 % | 0.1 % | **5.9 %** | 5.9 % | 6.4 % | 5.7 % |
+
+Build 1233 added a checkpoint fast path: timers, interrupts and thread switches could arrive up to a batch late and the game missed its VBlank. **Off by default** (job 5041, current build): on 376 of 5011 frames slow = 7.5 %, off 4 of 4783 = **0.1 %**, also 0.1 % at FOV 110.
+
+### ❌ FOV: scaling the portal test
+
+**Problem.** At FOV 110 rocks and walls go missing in Siberia. The room visibility (bgPortalCalcPos 0x2614F8) converts the room's screen rectangle with the screen info's 60 degree projection scale.
+
+**Tried.** Scaling the screen halves by tan(30)/tan(fov/2) while the portal functions run (Steam Deck jobs 0134, 0136, same route with and without): it closed one gap in the rocks and removed most of the Siberia dam in another spot. A "draw everything" reference by shrinking the halves did not work either: the room rectangles collapse and whole rooms disappear.
+
+**Result.** Off. The FOV slider is held back for 1.6.0 (fixed at 60, an old saved value is ignored). Next: read the clip rectangles the renderer gets per room instead of guessing at the scale.
+
+### 🧩 Smaller things in the release
+
+- One-time notice on the first start of 1.6 about the new renderer (closes with Enter or A, or after 40 s).
+- Fit any screen (21:9, 32:9 without bars) held back after graphics errors and mouse problems on a 32:9 screen; a saved fit mode becomes 16:9.
+
+---
+
 ## 19 Dec 2026
 
 ### 🚀 Specialised shaders, part 2: key memory and a warm-up draw (Steam Deck)
