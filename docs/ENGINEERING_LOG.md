@@ -14,6 +14,50 @@ How to read this log: each entry says what was tried, how it was measured and wh
 
 ---
 
+## 21 Dec 2026
+
+<img src="img/scoreboard-2026-12-21.svg" width="100%" alt="Scoreboard 20-21 Dec 2026: wins, fixes, misses, open bugs">
+
+### 🚀 Released: Crystal Cut 1.6.4 and 1.6.5
+
+Two releases in two days, both driven by the first wave of Nvidia and Windows AMD players. 1.6.5 shipped after the full package test (35 of 35, 61.7 fps), update paths from 1.6.4 and 1.5.5 with saves kept, the PAL setup, and the launcher update downloaded back from the release (5006 files, 0 missing, 0 hash mismatches).
+
+### ✅ Nvidia: specialised shaders off
+
+**Problem.** Nvidia players reported low frame rates and freezes; a GTX 1050 laptop became our Nvidia test station.
+
+**Measured.** Menu at 2x: with specialised shaders 18 fps and freezes of up to 6 s (the driver compiles on the draw), without them 22 fps and no freezes (**+22 %**). 1x vs 2x in the menu: 35 vs 23 fps, GPU-bound (80 to 95 % load). An RTX 3070 on Windows showed 23 to 26 fps with them on.
+
+**Result.** Specialised shaders run on Mesa drivers only (Linux AMD and Intel, Steam Deck), where they win (PC -19 %, Deck 2x -14 %). `TS2_GS_HWSPEC=1` forces them on anywhere.
+
+### ✅ Frame fetch strips and the copy path
+
+Non-overlapping strips now share one draw (`TS2_GS_STRIPBATCH`, default on): pixel identical on AMD, 0.00 % difference in 10 shots. On Nvidia (by `GL_VENDOR`) the strips read from a copy of the touched boxes (`glCopyImageSubData`) and the trailing texture barrier is skipped (`TS2_GS_FBCOPY`). Forced on AMD in the Chicago scope: 8239 runs from the copy, picture 0.00 % different at both scope shots, 61.0 vs 61.2 fps over 169 s. Still to measure on real Nvidia hardware, where a player saw the scope fall from 60 to 11 fps.
+
+### ✅ AMD on Windows: crash at the first picture
+
+**Problem.** An RX 7900 XTX on Windows built shaders for over an hour, then crashed (player log through RecompLauncher).
+
+**Found.** The Windows exe was rebuilt with the same toolchain and switches as the player's setup, plus a pdb. The crash address maps to a memcpy in `GSGpuBackend::Present`, reached from the presentation latch: the picture rows were copied with the picture size alone, never checked against the bytes actually read back.
+
+**Proven.** A test-only switch handed `Present` a 4 KB picture followed by a page that faults, the way the driver did. Old code: crash in the crash handler, no picture. New code: 5 frames skipped, **59.93 fps**, normal screenshots.
+
+### ✅ 16:9 scope sides on the GPU
+
+The Vintage Rifle scope is 3D geometry, not a HUD sprite, so the sides showed level strips in 16:9. The scope ring's span is recorded per frame and a small compute pass blacks the columns outside it before the picture leaves the GPU, also on the zero copy path Linux uses. Two attempts on the CPU had no effect (the picture never passes the CPU on Linux), the first GPU mapping cut the ring (640 vs 512 units), a 1.5 unit margin removed the last seam.
+
+### ❌ Compiling specialised shaders in batches
+
+16 shaders handed to the driver at once (`TS2_GS_HWSPEC_BATCH`): 17 of 82 ready after 2 minutes on AMD, one at a time 19 of 82. Stays at 1.
+
+### 🟡 Open
+
+- GTX 1050 at 2x in matches: 2 to 4 fps, the compute raster needs ~270 ms per frame for feedback draws. 1x runs at 60.
+- Intel HD 630: unplayable.
+- Copy path on real Nvidia hardware.
+
+---
+
 ## 20 Dec 2026
 
 ### 🚀 Released: Crystal Cut 1.6

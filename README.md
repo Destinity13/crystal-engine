@@ -7,7 +7,7 @@ The graphics heart of [Crystal Cut](https://github.com/Destinity13/TimeSplitters
 
 [![License](https://img.shields.io/badge/license-GPL--3.0-green?style=for-the-badge)](LICENSE)
 [![OpenGL](https://img.shields.io/badge/OpenGL-4.5-5586a4?style=for-the-badge&logo=opengl&logoColor=white)](#requirements)
-[![Ships in](https://img.shields.io/badge/ships%20in-Crystal%20Cut%201.6-e05d44?style=for-the-badge)](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.0)
+[![Ships in](https://img.shields.io/badge/ships%20in-Crystal%20Cut%201.6.5-e05d44?style=for-the-badge)](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.5)
 [![Discord](https://img.shields.io/badge/Discord-join%20us-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/2pG9a8HNSh)
 
 [What it is](#what-it-is) · [Latest](#latest) · [Numbers](#numbers) · [Engineering log](docs/ENGINEERING_LOG.md) · [How it works](#how-it-works) · [Inside the code](#inside-the-code) · [Roadmap](#roadmap) · [Credits](#credits)
@@ -35,7 +35,19 @@ Most PS2 recomps borrow an emulator's GS for that. It works, but it's a black bo
 
 ## Latest
 
-> **20 Dec 2026** · full details, misses included: [Engineering log](docs/ENGINEERING_LOG.md)
+> **21 Dec 2026** · Crystal Cut 1.6.4 and 1.6.5 · full details: [Engineering log](docs/ENGINEERING_LOG.md)
+
+<img src="docs/img/scoreboard-2026-12-21.svg" width="100%" alt="Engineering log 20-21 Dec 2026: wins, fixes, misses, open bugs">
+
+**Nvidia and AMD on Windows.** The first wave of players on Nvidia and on AMD under Windows found what our own AMD on Linux setup could not. Specialised draw shaders now run on Mesa drivers only: on a GTX 1050 the menu at 2x went from **18 to 22 fps** and the freezes of up to 6 s are gone; on AMD under Windows the driver had built them for over an hour.
+
+**A crash, found from a player's log.** A Radeon RX 7900 XTX on Windows crashed at the very first picture. We rebuilt the exact Windows exe with debug symbols, mapped the address from the log to the copy of the finished picture and found it was copied without checking that the GPU had handed it over completely. A reproduction that feeds the renderer exactly such a short picture crashes the old code; the new code skips that one frame and keeps running at **59.93 fps**.
+
+**Frame fetch, two ways.** Non-overlapping strips now share one draw (pixel identical, 0.00 % in 10 shots). On Nvidia the strips read from a copy of the frame instead of the frame itself; forced on AMD to check it: **8239 runs from the copy, picture 0.00 % different, 61.0 vs 61.2 fps**.
+
+**Open:** feedback-heavy matches on a GTX 1050 at 2x (2 to 4 fps, compute raster at ~270 ms per frame; 1x runs at 60) and the copy path on real Nvidia hardware.
+
+> **20 Dec 2026**
 
 **Shipped in Crystal Cut 1.6.** The first stable release with Crystal Engine as the only renderer. Full package test 35 of 35 on exactly the released packages: every resolution from 1x to 4x on OpenGL plus Vulkan output at 61.7 fps with 100 % of the picture, 144 Hz, effects, Online+, MapMaker.
 
@@ -155,6 +167,10 @@ Every knob is an environment switch (`TS2_GS_*`), so every change can be measure
 - [x] black wedges in the 16:9 sky (issue #61): found in the radar rule of the HUD squeeze, fixed, 5.7 % > 1.3 % black
 - [x] specialised draw shaders on their own compiler thread, remembered between starts, warm-up draw: PC -19 %, Steam Deck 2x -14 %
 - [x] released as the only renderer of Crystal Cut 1.6
+- [x] Nvidia: specialised shaders on Mesa only, frame fetch strips in one draw, frame fetch from a copy (1.6.4)
+- [x] AMD on Windows: crash at the first picture fixed from a player's log, reproduced and proven (1.6.5)
+- [x] 16:9 scope sides blacked out on the GPU, also on the zero copy path (1.6.5)
+- [ ] weak GPUs (GTX 1050 class) at 2x: feedback draws off the compute raster
 - [ ] room visibility at wide field of view (portal culling uses the game's 60 degree scale)
 - [ ] primitive setup and the per-frame GS download on the CPU side
 - [ ] zero copy on Windows (shared GPU memory through Win32 handles, like Linux already does)

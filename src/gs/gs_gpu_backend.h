@@ -444,8 +444,17 @@ public:
                         else { call([&] { m_gpu.presentPollPtr(t, m_presentBuf, true, m_presPtr, m_presBytes); }); w = tw; h = th; m_pres1 = -1; }
                         m_last1Dim[0] = w; m_last1Dim[1] = h;
                     }
-                    bool anyColour = fbp != 0u;
-                    for (size_t k = 0; !anyColour && m_presPtr && k + 4 <= m_presBytes; k += 4)
+                    // 21 Dec 2026 (Windows, AMD RX 7900 XTX, 1.6.4: crash in a memcpy right here at the first picture, mapped with a rebuilt
+                    // exe + pdb): the rows below were copied with the picture size alone, never checked against the bytes actually read
+                    // back (ring start / a poll that did not finish on that driver) or against the 640x512 frame. Now a picture that does
+                    // not fit is not used: this frame goes the CPU way below, the next one tries again.
+                    const bool passt = m_presPtr && w && h && w <= 640u && h <= 512u && m_presBytes >= size_t(w) * h * 4u;
+                    if (!passt)
+                    {
+                        static int lg = 5; if (lg > 0) { --lg; std::fprintf(stderr, "[ts2gs] picture skipped: %ux%u, %zu bytes read back\n", w, h, m_presBytes); }
+                    }
+                    bool anyColour = passt && fbp != 0u;
+                    for (size_t k = 0; passt && !anyColour && m_presPtr && k + 4 <= m_presBytes; k += 4)
                         anyColour = (m_presPtr[k] | m_presPtr[k + 1] | m_presPtr[k + 2]) != 0;
                     if (anyColour)   // (an all black frame at fbp 0 makes the CPU path look at the context frames)
                     {

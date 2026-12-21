@@ -44,6 +44,8 @@
 
 int ps2xGsBridgeOption(int id, int fallback);   // gs_frontend.cpp
 int ps2xGsBridgeMonitorHeight();   // gs_frontend.cpp: monitor pixel height before the bridge starts (17 Dec 2026)
+// ps2_memory.cpp: 16:9 scope bars (scopeBalken)
+extern std::atomic<int> g_ps2xScopeRingX0, g_ps2xScopeRingX1; extern std::atomic<long long> g_ps2xScopeRingMs; extern std::atomic<bool> g_ps2xFovGezoomt;
 namespace ts2gs
 {
 inline int g_mapZbp = -1, g_mapZpsm = 0, g_mapFbw = 8;   // 16 Dec research: depth buffer of the uplink map draws (TS2GS_BOXLOG)
@@ -95,7 +97,7 @@ TS2GS_GL_FUNCS(TS2GS_DECL)
 TS2GS_GL_HW(TS2GS_DECL)
 // optional (zero copy into memory the window's Vulkan device shares, GL_EXT_memory_object_fd); null = not offered
 #define TS2GS_GL_EXT(X) \
-    X(void, glTextureBarrier, ()) X(const GLubyte *, glGetStringi, (GLenum, GLuint)) X(void, glMaxShaderCompilerThreadsKHR, (GLuint)) \
+    X(void, glTextureBarrier, ()) X(void, glCopyImageSubData, (GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei)) X(const GLubyte *, glGetStringi, (GLenum, GLuint)) X(void, glMaxShaderCompilerThreadsKHR, (GLuint)) \
     X(void, glCreateMemoryObjectsEXT, (GLsizei, GLuint *)) X(void, glMemoryObjectParameterivEXT, (GLuint, GLenum, const GLint *)) \
     X(void, glImportMemoryFdEXT, (GLuint, GLuint64, GLenum, GLint)) X(void, glNamedBufferStorageMemEXT, (GLuint, GLsizeiptr, GLuint, GLuint64)) \
     X(void, glGetUnsignedBytei_vEXT, (GLenum, GLuint, GLubyte *)) X(void, glDeleteMemoryObjectsEXT, (GLsizei, const GLuint *)) X(void, glDeleteBuffers, (GLsizei, const GLuint *)) \
@@ -105,6 +107,8 @@ TS2GS_GL_EXT(TS2GS_DECL)
 // the bridge's shared picture slots (set by gs_frontend from the bridge library, newer bridges only)
 inline int (*&sharedAllocFn())(unsigned long long, int *, unsigned long long *, unsigned char *) { static int (*f)(unsigned long long, int *, unsigned long long *, unsigned char *) = nullptr; return f; }
 inline void (*&sharedReadyFn())(int, int, int) { static void (*f)(int, int, int) = nullptr; return f; }
+// 20 Dec 2026: text events to the bridge overlay (ps2xgs_text): id 10 = shader progress "done\ttotal", id 11 = notice line
+inline void (*&textFn())(int, const char *) { static void (*f)(int, const char *) = nullptr; return f; }
 
 // 19 Dec 2026: a second OpenGL context that shares objects with the renderer's, for a compiler thread (specialised draw
 // shaders, ts2gs_core.h HwSpecCompiler). makeCurrent() is called once on that thread. Empty = no worker context.
@@ -149,31 +153,47 @@ private:
 #endif
         }
         if (!glWorkerCtx().makeCurrent()) { m_broken = true; std::fprintf(stderr, "[ts2gs] shader compiler context failed: specialised shaders off\n"); return; }
+        // 20 Dec 2026 (j5070: cold driver cache, one at a time: 22 of 82 variants in 124 s): the queue is taken in batches and
+        // every shader of a batch is handed to the driver before the first result is asked for, so a driver with
+        // KHR_parallel_shader_compile (Mesa, Nvidia) builds them on all its threads at once. TS2_GS_HWSPEC_BATCH=n (1 = old way).
+        static const size_t batchMax = [] { const char *v = std::getenv("TS2_GS_HWSPEC_BATCH"); const long n = v && *v ? std::atol(v) : 1; return size_t(n < 1 ? 1 : n > 64 ? 64 : n); }();
+        // 21 Dec 2026 (Windows AMD report on 1.6.4: shaders "built for over an hour", then a crash): the driver thread pool is only
+        // asked for when batching is on (TS2_GS_HWSPEC_BATCH > 1, research); 1.6.3 never called it.
+        if (batchMax > 1 && glMaxShaderCompilerThreadsKHR) glMaxShaderCompilerThreadsKHR(0xFFFFFFFFu);
+        struct Run { uint64_t key; GLuint sh[2]; GLuint pr; };
         for (;;)
         {
-            Job j;
+            std::vector<Job> jobs;
             {
                 std::unique_lock<std::mutex> l(m_mx);
                 m_cv.wait(l, [this] { return !m_q.empty(); });
-                j = std::move(m_q.front()); m_q.pop_front();
+                while (!m_q.empty() && jobs.size() < batchMax) { jobs.push_back(std::move(m_q.front())); m_q.pop_front(); }
             }
             const auto t0 = std::chrono::steady_clock::now();
-            GLuint sh[2] = {glCreateShader(0x8B31 /* VERTEX */), glCreateShader(0x8B30 /* FRAGMENT */)};
-            const std::string src[2] = {"#version 450\n" + j.vs, "#version 450\n" + j.fs};
-            for (int i = 0; i < 2; ++i) { const char *c = src[i].c_str(); glShaderSource(sh[i], 1, &c, nullptr); glCompileShader(sh[i]); }
-            const GLuint pr = glCreateProgram(); glAttachShader(pr, sh[0]); glAttachShader(pr, sh[1]); glLinkProgram(pr);
-            GLint ok = 0; glGetProgramiv(pr, GL_LINK_STATUS, &ok);
-            if (ok && warmOn()) warmUp(pr);
-            Done d{j.key, pr, ok != 0, {}, 0};
-            if (!ok)
+            std::vector<Run> runs; runs.reserve(jobs.size());
+            for (Job &j : jobs)
             {
-                char log[4096] = {}; GLint cs = 0; glGetShaderiv(sh[1], GL_COMPILE_STATUS, &cs);
-                if (!cs) glGetShaderInfoLog(sh[1], sizeof log, nullptr, log); else glGetProgramInfoLog(pr, sizeof log, nullptr, log);
-                d.log = log;
+                Run r{j.key, {glCreateShader(0x8B31 /* VERTEX */), glCreateShader(0x8B30 /* FRAGMENT */)}, 0};
+                const std::string src[2] = {"#version 450\n" + j.vs, "#version 450\n" + j.fs};
+                for (int i = 0; i < 2; ++i) { const char *c = src[i].c_str(); glShaderSource(r.sh[i], 1, &c, nullptr); glCompileShader(r.sh[i]); }
+                r.pr = glCreateProgram(); glAttachShader(r.pr, r.sh[0]); glAttachShader(r.pr, r.sh[1]); glLinkProgram(r.pr);
+                runs.push_back(r);
             }
-            glFinish();   // the program is complete before the renderer's context uses it
-            d.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            std::lock_guard<std::mutex> l(m_mx); m_done.push_back(std::move(d));
+            for (Run &r : runs)
+            {
+                GLint ok = 0; glGetProgramiv(r.pr, GL_LINK_STATUS, &ok);   // waits for this one only; the others keep building
+                if (ok && warmOn()) warmUp(r.pr);
+                Done d{r.key, r.pr, ok != 0, {}, 0};
+                if (!ok)
+                {
+                    char log[4096] = {}; GLint cs = 0; glGetShaderiv(r.sh[1], GL_COMPILE_STATUS, &cs);
+                    if (!cs) glGetShaderInfoLog(r.sh[1], sizeof log, nullptr, log); else glGetProgramInfoLog(r.pr, sizeof log, nullptr, log);
+                    d.log = log;
+                }
+                glFinish();   // the program is complete before the renderer's context uses it
+                d.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::lock_guard<std::mutex> l(m_mx); m_done.push_back(std::move(d));
+            }
         }
     }
     // 19 Dec 2026 (Deck 0131: every newly ready variant gave a 0.2-0.7 s hitch on the drawing thread at its first draw: the driver
@@ -447,9 +467,36 @@ public:
     // TS2_GS_HWSPEC=0 = generic only.
     struct HwProg { GLuint pr = 0; bool ready = false, failed = false; GLint first = -1, target = -1, scale = -1, tex = -1, zs = -1, at = -1, fb = -1, rt = -1, rtSz = -1; };
     std::string m_hwVsSrc, m_hwFsHead, m_hwFsBody;
+    std::vector<std::array<int, 4>> m_stripBox;   
+    GLuint m_fbCopyTex = 0; GLsizei m_fbCopyW = 0, m_fbCopyH = 0; uint64_t hwFbCopyRuns = 0;   // frame-fetch strips read a copy (non-Mesa)   // frame-fetch strips drawn since the last texture barrier
     std::unordered_map<uint64_t, HwProg> m_hwSpec; HwProg m_hwGen; bool m_hwPar = false; uint32_t m_hwSpecPending = 0; HwSpecCompiler *m_hwSpecC = nullptr; std::string m_hwSpecFile;
+    // 20 Dec 2026 (user report RTX 3070, Linux, driver 620: fps fell to 12-23 exactly while variants were compiled, 59.9 once
+    // they were done; user: "people must see what happens"): progress of the start-up compile goes to the overlay, and when a
+    // compile holds up a frame during play, new variants are only remembered and built at the next start (behind the bar).
+    uint32_t m_shTotal = 0, m_shDone = 0, m_shSent = ~0u; bool m_hwSpecDefer = false; std::chrono::steady_clock::time_point m_shLast{};
+    void shProgress(bool force = false)
+    {
+        if (!textFn() || (!force && m_shDone == m_shSent)) return;
+        m_shSent = m_shDone; char b[64]; std::snprintf(b, sizeof b, "%u\t%u", m_shDone, m_shTotal); textFn()(10, b);
+    }
     uint64_t hwSpecDraws = 0, hwSpecGeneric = 0, hwSpecMade = 0, hwSpecFailed = 0;
-    static bool hwSpecOn() { static const bool e = [] { const char *v = std::getenv("TS2_GS_HWSPEC"); return !(v && *v == '0'); }(); return e; }
+    // 20 Dec 2026 (laptop GTX 1050, w005: with them 18 fps and freezes of up to 6 s, without them 22 fps and none; RTX 3070 player log:
+    // the dips sat exactly where variants came in): the Nvidia/Windows drivers rebuild a program for the real draw state on the
+    // drawing thread, the warm-up draw on the compiler thread does not cover it. So specialised shaders are off on Nvidia only (Mesa/AMD/Intel unchanged). TS2_GS_HWSPEC=1 forces them on, =0 off.
+    static bool hwSpecOn()
+    {
+        static const bool e = []
+        {
+            const char *v = std::getenv("TS2_GS_HWSPEC");
+            if (v && *v) return *v != '0';
+            // only Nvidia changes (user: AMD must not change because of the Nvidia fix); every other driver keeps 1.6.3's behaviour
+            // 21 Dec 2026: only on Mesa (Linux AMD/Intel, Steam Deck), where they were measured to help. Nvidia (freezes) and the
+            // Windows AMD driver (1.6.4 report: endless shader building, crash) get the generic program like before 1.6.
+            const char *ver = reinterpret_cast<const char *>(glGetString(GL_VERSION));
+            return ver && std::strstr(ver, "Mesa") != nullptr;
+        }();
+        return e;
+    }
     struct HwZ;
     struct HwRt { uint32_t fbp = 0, fbw = 0, psm = 0, zbp = 0, zpsm = 0, W = 0, H = 0; GLuint fbo = 0, col = 0, zc = 0, dep = 0; uint64_t gen = 0;
                   bool dirty = false, dz = false; int dx0 = 0, dy0 = 0, dx1 = -1, dy1 = -1; HwZ *z = nullptr; };   // 17 Dec: drawn, not yet written back (lazy)
@@ -634,11 +681,22 @@ public:
                                 m_hwSpec.emplace(k, HwProg{}); ++m_hwSpecPending; ++n;
                                 m_hwSpecC->push(k, m_hwVsSrc, m_hwFsHead + hwSpecDefs(k) + m_hwFsBody);
                             }
-                            if (n) std::fprintf(stderr, "[ts2gs] specialised draw shaders: %u known from earlier runs, compiling now\n", n);
+                            // shipped list (gs_shaders/hwspec_keys_default.txt): the variants a normal session needs, so even the very
+                            // first start builds them behind the progress bar instead of during the first match
+                            std::ifstream fd(m_shaderDir + "/hwspec_keys_default.txt");
+                            while (std::getline(fd, ln) && n < 768u)
+                            {
+                                const uint64_t k = std::strtoull(ln.c_str(), nullptr, 16);
+                                if (!(k >> 63) || m_hwSpec.count(k)) continue;
+                                m_hwSpec.emplace(k, HwProg{}); ++m_hwSpecPending; ++n;
+                                m_hwSpecC->push(k, m_hwVsSrc, m_hwFsHead + hwSpecDefs(k) + m_hwFsBody);
+                            }
+                            m_shTotal = n; m_shDone = 0; shProgress(true);
+                            if (n) std::fprintf(stderr, "[ts2gs] specialised draw shaders: %u known (earlier runs and the package list), compiling now\n", n);
                         }
                     }
                 }
-                std::fprintf(stderr, "[ts2gs] specialised draw shaders: %s\n", !hwSpecOn() ? "off (TS2_GS_HWSPEC=0)" : m_hwSpecC ? "on (own compiler thread)" : "off (no second GL context)");
+                std::fprintf(stderr, "[ts2gs] specialised draw shaders: %s\n", !hwSpecOn() ? "off (only used on Mesa drivers; TS2_GS_HWSPEC=1 forces them on)" : m_hwSpecC ? "on (own compiler thread)" : "off (no second GL context)");
                 // 17 Dec: anti-aliasing setting = real multisampling of the hardware targets (edges smoothed by the GPU, the
                 // pixel shaded once): 4 or 8 samples, when the driver can read/write multisampled images. TS2_GS_HWMSAA=0/4/8.
                 {
@@ -1025,7 +1083,7 @@ public:
             m_prims.clear(); m_states.clear(); m_stateIdx.clear(); m_tileOrder.clear(); m_writes.clear(); m_reads.clear(); m_cacheValid = false; m_passHasFeedback = false; m_fbB.on = false;
             m_hwGl.clear();
             static long shown = 0; if (presentCount() - shown >= 600) { shown = presentCount(); std::fprintf(stderr, "[hwrt] passes in hardware %llu, primitives %llu, uploads %llu (colour %llu, depth %llu), resolves %llu (memory ops: all %llu, targeted %llu, sample 0 only %llu), direct display reads %llu (missed %llu), GPU ms draw %.0f sync %.0f odd %.0f zfill %.0f tex %.0f present %.0f, GPU textures %llu (runs with one %llu)\n", (unsigned long long)hwPasses, (unsigned long long)hwPrimsDrawn, (unsigned long long)hwUploads, (unsigned long long)hwColUploads, (unsigned long long)hwZUploads, (unsigned long long)hwResolves, (unsigned long long)hwOpResolveAll, (unsigned long long)hwOpResolveHit, (unsigned long long)hwS0Resolves, (unsigned long long)hwDirectReads, (unsigned long long)hwDirectMiss, gpuHwDrawMs, gpuHwSyncMs, gpuHwMiscMs[0], gpuHwMiscMs[1], gpuHwMiscMs[2], gpuPresMs, (unsigned long long)hwTexMade, (unsigned long long)hwTexRuns);
-                std::fprintf(stderr, "[hwrt] split passes %llu (odd primitives on the compute path %llu; write-back by box %llu, whole %llu, pending fixed %llu, alpha-fail passes not split %llu, frame-fetch strips %llu in %llu draws, target textures %llu runs (missed %llu))\n", (unsigned long long)hwSplitPasses, (unsigned long long)hwSplitPrims, (unsigned long long)culBoxKnown, (unsigned long long)culBoxUnknown, (unsigned long long)culPendingFix, (unsigned long long)hwSplitAfOff, (unsigned long long)hwFbFetchPrims, (unsigned long long)hwFbFetchDraws, (unsigned long long)hwRtTexRuns, (unsigned long long)hwRtTexMiss);
+                std::fprintf(stderr, "[hwrt] split passes %llu (odd primitives on the compute path %llu; write-back by box %llu, whole %llu, pending fixed %llu, alpha-fail passes not split %llu, frame-fetch strips %llu in %llu draws (%llu runs from a copy), target textures %llu runs (missed %llu))\n", (unsigned long long)hwSplitPasses, (unsigned long long)hwSplitPrims, (unsigned long long)culBoxKnown, (unsigned long long)culBoxUnknown, (unsigned long long)culPendingFix, (unsigned long long)hwSplitAfOff, (unsigned long long)hwFbFetchPrims, (unsigned long long)hwFbFetchDraws, (unsigned long long)hwFbCopyRuns, (unsigned long long)hwRtTexRuns, (unsigned long long)hwRtTexMiss);
                 std::fprintf(stderr, "[hwrt] specialised shaders: %llu made, %llu failed, %zu known; draws with a variant %llu, with the generic one %llu\n", (unsigned long long)hwSpecMade, (unsigned long long)hwSpecFailed, m_hwSpec.size(), (unsigned long long)hwSpecDraws, (unsigned long long)hwSpecGeneric);
                 for (int i = 0; i < 32; ++i) if (m_opHitBy[i]) std::fprintf(stderr, "[hwrt]    targeted write-back before memory op %d: %llu\n", i, (unsigned long long)m_opHitBy[i]);
                 for (int i = 0; i < 32; ++i) if (m_opAllBy[i]) std::fprintf(stderr, "[hwrt]    full write-back before memory op %d: %llu\n", i, (unsigned long long)m_opAllBy[i]);
@@ -1202,8 +1260,13 @@ public:
     void hwSpecCollect()
     {
         HwSpecCompiler::Done d;
+        const auto jetzt = std::chrono::steady_clock::now();
+        const double luecke = m_shLast.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(jetzt - m_shLast).count() : 0.0;
+        m_shLast = jetzt;
+        bool neu = false;
         while (m_hwSpecC && m_hwSpecC->pop(d))
         {
+            neu = true; if (m_shDone < m_shTotal) ++m_shDone;
             auto it = m_hwSpec.find(d.key); if (it == m_hwSpec.end()) continue;
             if (m_hwSpecPending) --m_hwSpecPending;
             HwProg &h = it->second; h.pr = d.pr;
@@ -1216,6 +1279,18 @@ public:
             h.ready = true; hwProgLocs(h); ++hwSpecMade;
             if (hwSpecMade <= 40u && std::getenv("TS2_GS_STATS")) std::fprintf(stderr, "[hwspec] variant %llu ready after %.0f ms compile\n", (unsigned long long)hwSpecMade, d.ms);
         }
+        if (neu) shProgress(m_hwSpecPending == 0);
+        // the start-up batch is done when nothing is pending any more; after that a compile that coincides with a frame gap
+        // over 50 ms switches to "remember only" for the rest of the session (TS2_GS_HWSPEC_DEFER=0: never, =1: always)
+        static const int deferEnv = [] { const char *e = std::getenv("TS2_GS_HWSPEC_DEFER"); return e && *e ? std::atoi(e) : -1; }();
+        if (m_shTotal && m_shDone >= m_shTotal && m_hwSpecPending == 0) m_shTotal = 0;
+        if (!m_hwSpecDefer && deferEnv != 0 && neu && m_shTotal == 0 && luecke > 50.0)
+        {
+            m_hwSpecDefer = true;
+            std::fprintf(stderr, "[ts2gs] a shader compile held up a frame (%.0f ms): new variants are remembered and built at the next start\n", luecke);
+            if (textFn()) textFn()(11, "New graphics shaders are saved and get prepared at the next start.");
+        }
+        if (deferEnv == 1) m_hwSpecDefer = true;
     }
     // the program for this draw: the ready variant, else the generic one (a missing variant is queued for the compiler thread)
     const HwProg &hwProgFor(uint64_t key)
@@ -1225,9 +1300,9 @@ public:
         if (it == m_hwSpec.end())
         {
             if (m_hwSpecPending >= 600u || m_hwSpec.size() >= 1024u) { ++hwSpecGeneric; return m_hwGen; }
-            m_hwSpec.emplace(key, HwProg{}); ++m_hwSpecPending; ++hwSpecGeneric;
+            m_hwSpec.emplace(key, HwProg{}); ++hwSpecGeneric;
             if (!m_hwSpecFile.empty()) if (std::FILE *kf = std::fopen(m_hwSpecFile.c_str(), "a")) { std::fprintf(kf, "%016llx\n", (unsigned long long)key); std::fclose(kf); }
-            m_hwSpecC->push(key, m_hwVsSrc, m_hwFsHead + hwSpecDefs(key) + m_hwFsBody);
+            if (!m_hwSpecDefer) { ++m_hwSpecPending; m_hwSpecC->push(key, m_hwVsSrc, m_hwFsHead + hwSpecDefs(key) + m_hwFsBody); }
             return m_hwGen;
         }
         if (it->second.ready) { ++hwSpecDraws; return it->second; }
@@ -1629,8 +1704,76 @@ public:
             if (g.fbRead)
             {   // strips that read their own pixel: one by one, each behind a texture barrier (it sees what the strips before it wrote)
                 glBindTextureUnit(2, rt.col);
-                for (uint32_t k = i; k < j; ++k) { glTextureBarrier(); glDrawArrays(4, GLint((k - i) * 6u), 6); ++hwFbFetchDraws; }
-                glTextureBarrier();
+                // 20 Dec 2026 (RTX 3070 player: sniper scope 60 -> 11 fps; ~30000 strips each with its own barrier and draw): strips
+                // whose boxes do not overlap any strip since the last barrier read only pixels nobody wrote in between, so they go
+                // in one draw (ARB_texture_barrier: one read and one write per texel is fine); a barrier only where boxes overlap.
+                // Nvidia drivers drain the GPU on every barrier. TS2_GS_STRIPBATCH=0 = one by one as before.
+                static const bool stripBatch = [] { const char *e = std::getenv("TS2_GS_STRIPBATCH"); return !(e && *e == '0'); }();
+                // 20 Dec 2026 (RTX 3070 player, scope 60 -> 11 fps at ~27 strips per frame = ~2.5 ms per strip): a texture barrier on
+                // a colour target the GPU keeps compressed makes the Nvidia driver decompress the WHOLE target (3x: 1920x1344
+                // RGBA16F) every time, whatever the strip's size. Instead each strip's own box is copied into a scratch texture and
+                // the strip samples that copy: no feedback loop, no barrier, only the strip's pixels move. Default on for Nvidia only
+                // (every other driver keeps the barrier path, j5083: Mesa 62 -> 52 fps with the copy). TS2_GS_FBCOPY=1 forces it on, =0 off.
+                static const bool fbCopy = [] { const char *e = std::getenv("TS2_GS_FBCOPY"); if (e && *e) return *e != '0';
+                                                const char *ven = reinterpret_cast<const char *>(glGetString(0x1F00 /* GL_VENDOR */)); return ven && std::strstr(ven, "NVIDIA") != nullptr; }();
+                if (fbCopy && glCopyImageSubData)
+                {
+                    const GLsizei tw = GLsizei(W * N), th = GLsizei(H * N);
+                    if (!m_fbCopyTex || m_fbCopyW != tw || m_fbCopyH != th)
+                    {
+                        if (m_fbCopyTex) glDeleteTextures(1, &m_fbCopyTex);
+                        glCreateTextures(0x0DE1, 1, &m_fbCopyTex); glTextureStorage2D(m_fbCopyTex, 1, 0x881A /* RGBA16F */, tw, th);
+                        m_fbCopyW = tw; m_fbCopyH = th;
+                    }
+                    glBindTextureUnit(2, m_fbCopyTex);
+                    m_stripBox.clear(); uint32_t run0 = i;
+                    auto copyBox = [&](int x0, int y0, int x1, int y1)
+                    {
+                        x0 = std::max(x0, 0); y0 = std::max(y0, 0); x1 = std::min(x1, int(W) - 1); y1 = std::min(y1, int(H) - 1);
+                        if (x1 < x0 || y1 < y0) return;
+                        glCopyImageSubData(rt.col, 0x0DE1, 0, GLint(x0 * N), GLint(y0 * N), 0, m_fbCopyTex, 0x0DE1, 0, GLint(x0 * N), GLint(y0 * N), 0,
+                                           GLsizei((x1 - x0 + 1) * N), GLsizei((y1 - y0 + 1) * N), 1);
+                    };
+                    for (uint32_t k = i; k < j; ++k)
+                    {
+                        const uint32_t *r = &m_prims[size_t(k) * PS];
+                        const int x0 = int(r[2]), y0 = int(r[3]), x1 = int(r[4]), y1 = int(r[5]);
+                        bool hit = false;
+                        for (const auto &bx : m_stripBox) if (x0 <= bx[2] && bx[0] <= x1 && y0 <= bx[3] && bx[1] <= y1) { hit = true; break; }
+                        if (hit)
+                        {   // everything collected so far: copy its boxes, then one draw
+                            for (const auto &bx : m_stripBox) copyBox(bx[0], bx[1], bx[2], bx[3]);
+                            glDrawArrays(4, GLint((run0 - i) * 6u), GLsizei((k - run0) * 6u)); ++hwFbFetchDraws;
+                            m_stripBox.clear(); run0 = k;
+                        }
+                        m_stripBox.push_back({x0, y0, x1, y1});
+                    }
+                    for (const auto &bx : m_stripBox) copyBox(bx[0], bx[1], bx[2], bx[3]);
+                    glDrawArrays(4, GLint((run0 - i) * 6u), GLsizei((j - run0) * 6u)); ++hwFbFetchDraws;
+                    ++hwFbCopyRuns;
+                }
+                else if (!stripBatch)
+                    for (uint32_t k = i; k < j; ++k) { glTextureBarrier(); glDrawArrays(4, GLint((k - i) * 6u), 6); ++hwFbFetchDraws; }
+                else
+                {
+                    m_stripBox.clear(); uint32_t run0 = i;
+                    glTextureBarrier();
+                    for (uint32_t k = i; k < j; ++k)
+                    {
+                        const uint32_t *r = &m_prims[size_t(k) * PS];
+                        const int x0 = int(r[2]), y0 = int(r[3]), x1 = int(r[4]), y1 = int(r[5]);
+                        bool hit = false;
+                        for (const auto &b : m_stripBox) if (x0 <= b[2] && b[0] <= x1 && y0 <= b[3] && b[1] <= y1) { hit = true; break; }
+                        if (hit)
+                        {
+                            glDrawArrays(4, GLint((run0 - i) * 6u), GLsizei((k - run0) * 6u)); ++hwFbFetchDraws;
+                            glTextureBarrier(); m_stripBox.clear(); run0 = k;
+                        }
+                        m_stripBox.push_back({x0, y0, x1, y1});
+                    }
+                    glDrawArrays(4, GLint((run0 - i) * 6u), GLsizei((j - run0) * 6u)); ++hwFbFetchDraws;
+                }
+                if (!(fbCopy && glCopyImageSubData)) glTextureBarrier();
                 if (cur->fb >= 0) glUniform1ui(cur->fb, 0u);
                 for (uint32_t k = i; k < j; ++k) { const uint32_t *r = &m_prims[size_t(k) * PS]; bx0 = std::min(bx0, int(r[2])); by0 = std::min(by0, int(r[3])); bx1 = std::max(bx1, int(r[4])); by1 = std::max(by1, int(r[5]));
                                                    px0 = std::min(px0, int(r[2])); py0 = std::min(py0, int(r[3])); px1 = std::max(px1, int(r[4])); py1 = std::max(py1, int(r[5])); }
@@ -2160,6 +2303,37 @@ public:
             std::fclose(f); std::fprintf(stderr, "[ts2gs] picture saved %s\n", fn);
         }
     }
+    // 21 Dec 2026: the same scope side bars as scopeBalken() for the zero-copy picture (it never reaches the CPU): one tiny compute pass
+    GLuint m_balkenProg = 0; bool m_balkenTried = false;
+    void gpuScopeBalken(int src, uint32_t w, uint32_t h)
+    {
+        if (vk || !::g_ps2xFovGezoomt.load(std::memory_order_relaxed) || w < 64u || h == 0u) return;
+        const long long jetzt = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (jetzt - ::g_ps2xScopeRingMs.load(std::memory_order_relaxed) > 100) return;
+        const int x0 = ::g_ps2xScopeRingX0.load(std::memory_order_relaxed), x1 = ::g_ps2xScopeRingX1.load(std::memory_order_relaxed);
+        if (x0 < 8 || x1 > 632 || x1 - x0 < 200) return;
+        if (!m_balkenTried)
+        {
+            m_balkenTried = true;
+            const char *src2 = "#version 450\nlayout(local_size_x = 64) in;\nlayout(std430, binding = 18) buffer B { uint px[]; };\n"
+                               "layout(location = 0) uniform uint W; layout(location = 1) uniform uint H; layout(location = 2) uniform uint C0; layout(location = 3) uniform uint C1;\n"
+                               "void main() { const uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y; if (x >= W || y >= H) return; if (x < C0 || x >= C1) px[y * W + x] &= 0xFF000000u; }\n";
+            const GLuint sh = glCreateShader(GL_COMPUTE_SHADER); glShaderSource(sh, 1, &src2, nullptr); glCompileShader(sh);
+            GLint ok = 0; glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+            if (ok) { m_balkenProg = glCreateProgram(); glAttachShader(m_balkenProg, sh); glLinkProgram(m_balkenProg); glGetProgramiv(m_balkenProg, GL_LINK_STATUS, &ok); if (!ok) m_balkenProg = 0; }
+            std::fprintf(stderr, "[ts2gs] scope side bars (zero copy): %s\n", m_balkenProg ? "ready" : "compile failed, off");
+        }
+        if (!m_balkenProg) return;
+        // the 2D coordinates are centred on 320 with one unit = 1/512 of the shown width (TS2 draws a 512 wide frame; measured
+        // j5112: the ring edges 152/488 lay at 110/530 of 640 on screen)
+        auto spalte = [&](int x, bool hoch) { const double f = 0.5 + (double(x) - 320.0 + (hoch ? -1.5 : 1.5)) / 512.0;  /* 1.5 units inside: the sprite edge left a faint seam */ const double c = std::clamp(f, 0.0, 1.0) * double(w); return uint32_t(hoch ? std::ceil(c) : std::floor(c)); };
+        const uint32_t c0 = spalte(x0, false), c1 = std::min<uint32_t>(w, spalte(x1, true));
+        bBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 18, bufs[src]);
+        glUseProgram(m_balkenProg); glUniform1ui(0, w); glUniform1ui(1, h); glUniform1ui(2, c0); glUniform1ui(3, c1);
+        glDispatchCompute((w + 63u) / 64u, h, 1);
+        bBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+    }
     int sharedStart(uint32_t psm, uint32_t fbpBlock, uint32_t fbw, uint32_t ox, uint32_t oy, uint32_t w, uint32_t h, uint32_t &ow, uint32_t &oh)
     {
         TCat tcat_(this, 12);
@@ -2169,6 +2343,7 @@ public:
         const size_t bytes = size_t(ow) * oh * 4u;
         if (!sharedReady(bytes)) return -1;
         const int k = int(m_shNext); m_shNext = (m_shNext + 1u) % 3u;
+        gpuScopeBalken(src, ow, oh);
         SharedSlot &sl = m_sh[k];
         if (sl.fence) { glClientWaitSync(sl.fence, 0x1u, 1000000000ull); glDeleteSync(sl.fence); sl.fence = nullptr; }
         bBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
@@ -2472,12 +2647,34 @@ public:
             out.resize(ob);
             bRead(14, 0, ob, out.data());
             *ow = W; *oh = H;
+            scopeBalken(out, W, H);
             return;
         }
         if (ow) *ow = w;
         if (oh) *oh = h;
         out.resize(bytes);
         bRead(7, 0, bytes, out.data());
+        scopeBalken(out, w, h);
+    }
+    // 21 Dec 2026 (16:9 Vintage Rifle scope, ps2_memory.cpp g_ps2xScopeRing*): while a scope view is up, the columns left and right of
+    // the squeezed scope ring are black like on the PS2 (there the black sides fill the 4:3 picture to its edges)
+    static void scopeBalken(std::vector<uint8_t> &out, uint32_t w, uint32_t h)
+    {
+        if (!::g_ps2xFovGezoomt.load(std::memory_order_relaxed) || w < 64u || h == 0u || out.size() < size_t(w) * h * 4u) return;
+        const long long jetzt = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (jetzt - ::g_ps2xScopeRingMs.load(std::memory_order_relaxed) > 100) return;
+        const int x0 = ::g_ps2xScopeRingX0.load(std::memory_order_relaxed), x1 = ::g_ps2xScopeRingX1.load(std::memory_order_relaxed);
+        if (x0 < 8 || x1 > 632 || x1 - x0 < 200) return;   // no gap at the sides (4:3, full-width scope pictures)
+        // the 2D coordinates are centred on 320 with one unit = 1/512 of the shown width (TS2 draws a 512 wide frame; measured
+        // j5112: the ring edges 152/488 lay at 110/530 of 640 on screen)
+        auto spalte = [&](int x, bool hoch) { const double f = 0.5 + (double(x) - 320.0 + (hoch ? -1.5 : 1.5)) / 512.0;  /* 1.5 units inside: the sprite edge left a faint seam */ const double c = std::clamp(f, 0.0, 1.0) * double(w); return uint32_t(hoch ? std::ceil(c) : std::floor(c)); };
+        const uint32_t c0 = spalte(x0, false), c1 = std::min<uint32_t>(w, spalte(x1, true));
+        for (uint32_t y = 0; y < h; ++y)
+        {
+            uint8_t *row = out.data() + size_t(y) * w * 4u;
+            for (uint32_t x = 0; x < c0; ++x) { row[x * 4u] = row[x * 4u + 1u] = row[x * 4u + 2u] = 0u; }
+            for (uint32_t x = c1; x < w; ++x) { row[x * 4u] = row[x * 4u + 1u] = row[x * 4u + 2u] = 0u; }
+        }
     }
     size_t fsrBytes = 0;
     // the whole GS memory state of another renderer (same GL context): start point for an in-between frame
