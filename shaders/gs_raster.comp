@@ -10,7 +10,14 @@ layout(std430, binding = 3) RST readonly buffer States { uint st[]; };      // 3
 layout(std430, binding = 4) RST readonly buffer Tiles { uvec4 tiles[]; };   // x, y, list offset, count
 layout(std430, binding = 5) RST readonly buffer Lists { uint plist[]; };
 layout(std430, binding = 15) RST readonly buffer ReplPool { uint replPix[]; };
-layout(std430, binding = 16) RST readonly buffer DecTex { uint decTex[]; };     // decoded static textures (gs_ops op 11), display samples   // texture replacements (packs, HD text), RGBA8
+// 21 Dec 2026 (Intel HD 630, Windows: "binding must be less than GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS (16)", every program failed): OpenGL
+// uses 0..15 only (binding 14 = the decoded textures there; the Vulkan layout keeps 17 buffers).
+#ifdef VULKAN
+layout(std430, binding = 16) RST readonly buffer DecTex { uint decTex[]; };
+#else
+layout(std430, binding = 14) RST readonly buffer DecTex { uint decTex[]; };
+#endif
+//     // decoded static textures (gs_ops op 11), display samples   // texture replacements (packs, HD text), RGBA8
 
 #define PS 48u
 #define SS 48u
@@ -460,6 +467,7 @@ const uint u_fbRead = SPEC_FBREAD;
 uniform uint u_fbRead;
 #endif
 layout(binding = 2) uniform sampler2D u_fb;
+uniform uint u_date;      // 23 Dec 2026: destination alpha test (TEST DATE / DATM): 0 off, 1 passes where the target's alpha bit 7 is 0, 2 where it is 1
 // 19 Dec 2026 night: a texture that is one of the colour targets, read straight from it (ts2gs_core.h hwRtTexFind)
 #ifdef SPEC_RTTEX
 const uint u_rtTex = SPEC_RTTEX;

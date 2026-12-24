@@ -19,6 +19,9 @@ noperspective out vec4 v_stqf;   // S, T, Q, fog
 noperspective out vec2 v_uv;
 flat out vec4 v_uvBox, v_stqBox, v_dST;
 flat out vec2 v_dQ;
+#ifdef HW_FAST
+flat out vec4 v_colF;   // 22 Dec 2026, fast draw path (gs_fast_frag.glsl): the last corner's colour for flat shading
+#endif
 #endif
 #if defined(HWZ) && HWZ == 2
 uniform float u_zs;       // 18 Dec (TS2_GS_HWZ=2): depth from the vertices, see gs_hw_frag.glsl
@@ -68,6 +71,9 @@ void main()
             const vec2 g2 = v_g2;
             const uint cw = primv[b + 20u + k];
             v_col = vec4(float(cw & 0xFFu), float((cw >> 8) & 0xFFu), float((cw >> 16) & 0xFFu), float(cw >> 24));
+#ifdef HW_FAST
+            { const uint c2 = primv[b + 22u]; v_colF = vec4(float(c2 & 0xFFu), float((c2 >> 8) & 0xFFu), float((c2 >> 16) & 0xFFu), float(c2 >> 24)); }
+#endif
             const uint fg = primv[b + 23u];
             v_stqf = vec4(uintBitsToFloat(primv[b + 24u + k * 3u]), uintBitsToFloat(primv[b + 25u + k * 3u]), uintBitsToFloat(primv[b + 26u + k * 3u]), float((fg >> (8u * k)) & 0xFFu));
             const uint uk = primv[b + 33u + k];
@@ -87,7 +93,30 @@ void main()
             v_dST = vec4(s3.x * g0 + s3.y * g1 + s3.z * g2, t3.x * g0 + t3.y * g1 + t3.z * g2);
             v_dQ = q3.x * g0 + q3.y * g1 + q3.z * g2;
         }
-        else { v_g01 = vec4(0.0); v_g2 = vec2(0.0); v_col = vec4(0.0); v_stqf = vec4(0.0); v_uv = vec2(0.0); v_uvBox = vec4(0.0); v_stqBox = vec4(0.0); v_dST = vec4(0.0); v_dQ = vec2(0.0); }
+#ifdef HW_FAST
+        else if (primv[p * 48u] == 1u)
+        {   // 22 Dec 2026, fast draw path: a sprite. Its texel coordinates run linearly over its box (gs_raster.comp spriteColorAt:
+            // u = u0 + (u1 - u0) * (x - ux0) / width), so the rasterizer can carry them; colour (second corner) and fog are flat.
+            const uint b = p * 48u;
+            const float ux0 = float(int(primv[b + 36u])), uy0 = float(int(primv[b + 37u]));
+            const float sw = uintBitsToFloat(primv[b + 38u]), sh = uintBitsToFloat(primv[b + 39u]);
+            const float u0f = uintBitsToFloat(primv[b + 40u]), v0f = uintBitsToFloat(primv[b + 41u]), u1f = uintBitsToFloat(primv[b + 42u]), v1f = uintBitsToFloat(primv[b + 43u]);
+            v_uv = vec2(sw != 0.0 ? u0f + (u1f - u0f) * ((x - ux0) / sw) : u0f, sh != 0.0 ? v0f + (v1f - v0f) * ((y - uy0) / sh) : v0f);
+            const uint c1 = primv[b + 21u];
+            v_colF = vec4(float(c1 & 0xFFu), float((c1 >> 8) & 0xFFu), float((c1 >> 16) & 0xFFu), float(c1 >> 24));
+            v_col = v_colF; v_stqf = vec4(0.0, 0.0, 1.0, float((primv[b + 23u] >> 8) & 0xFFu));
+            // flat words for the pixel shader: first pixel and size of the box, texel coordinates of both corners (it computes U/V itself)
+            v_g01 = vec4(0.0); v_g2 = vec2(0.0); v_uvBox = vec4(ux0, uy0, sw, sh); v_stqBox = vec4(u0f, v0f, u1f, v1f); v_dST = vec4(0.0);
+            v_dQ = vec2((sw <= 64.0 && sh <= 64.0) ? 1.0 : 0.0, 0.0);   // 23 Dec 2026: small sprite = exact U/V in the pixel shader
+        }
+#endif
+        else
+        {
+            v_g01 = vec4(0.0); v_g2 = vec2(0.0); v_col = vec4(0.0); v_stqf = vec4(0.0); v_uv = vec2(0.0); v_uvBox = vec4(0.0); v_stqBox = vec4(0.0); v_dST = vec4(0.0); v_dQ = vec2(0.0);
+#ifdef HW_FAST
+            v_colF = vec4(0.0);
+#endif
+        }
     }
 #endif
     float zn = 0.0;
@@ -95,7 +124,11 @@ void main()
     {   // triangle: the corner's own depth (prim words 14/16/18 hold it as a double); sprite, point, line: their flat depth (word 44)
         const uint b = p * 48u;
         const double zd = primv[b] == 0u ? packDouble2x32(uvec2(primv[b + 14u + (c < 3u ? c : 0u) * 2u], primv[b + 15u + (c < 3u ? c : 0u) * 2u])) : double(primv[b + 44u]);
+#ifdef HWZ01
+        zn = float(zd) * u_zs;   // 23 Dec 2026: depth range 0..1, exact (ts2gs_core.h hwZ01)
+#else
         zn = float(zd) * u_zs * 2.0 - 1.0;
+#endif
     }
 #endif
     gl_Position = vec4(x / u_target.x * 2.0 - 1.0, y / u_target.y * 2.0 - 1.0, zn, 1.0);   // y down in PS2 = up in NDC: the target is read flipped

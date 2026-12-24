@@ -18,6 +18,7 @@
 #include <vector>
 #include <type_traits>
 
+extern std::atomic<uint64_t> g_ps2xDetVsync;   // EeScheduler.cpp: the game's VBlank counter
 class GSRecordingBackend final : public GSRasterBackend
 {
 public:
@@ -48,9 +49,12 @@ public:
     static std::atomic<bool> &markerFlag() { static std::atomic<bool> f{false}; return f; }
     void marker()
     {
-        if (!m_file || !markerFlag().exchange(false, std::memory_order_acq_rel)) return;
+        if (!m_file || m_ended || !markerFlag().exchange(false, std::memory_order_acq_rel)) return;
         GSPresentationRequest q; { std::lock_guard<std::mutex> l(markerMutex()); q = markerReq(); }
-        if (!m_started && m_presents >= m_from)
+        // 23 Dec 2026: TS2_GSREC_TICK=<VBlank> (tests with inputs by VBlank): starts there and ends TS2_GSREC_FRAMES VBlanks later
+        static const uint64_t tick = [] { const char *e = std::getenv("TS2_GSREC_TICK"); return e ? std::strtoull(e, nullptr, 10) : 0ull; }();
+        const uint64_t vs = g_ps2xDetVsync.load(std::memory_order_acquire);
+        if (!m_started && (tick ? vs >= tick : m_presents >= m_from))
         {
             m_inner->Sync(GSSyncReason::DebugReadback);
             std::vector<uint8_t> v; m_inner->SnapshotVram(v);
@@ -61,7 +65,7 @@ public:
             std::vector<uint8_t> buf(sizeof q + 8, 0); std::memcpy(buf.data(), &q, sizeof q);
             put(R_PRESENT, buf.data(), static_cast<uint32_t>(buf.size()));
             std::fflush(m_file);
-            if (++m_recorded >= m_frames) { std::fclose(m_file); m_file = nullptr; std::fprintf(stderr, "[gsrec] %llu frames recorded\n", (unsigned long long)m_recorded); }
+            ++m_recorded; if (tick ? vs >= tick + m_frames : m_recorded >= m_frames) { m_ended = true; /* not closed here: another thread can be writing (Deck job 0210, pause menu) */ std::fprintf(stderr, "[gsrec] %llu frames recorded\n", (unsigned long long)m_recorded); }
         }
         if (m_file && (m_presents % 600u) == 0u) std::fprintf(stderr, "[gsrec] marker %llu\n", (unsigned long long)m_presents);
         ++m_presents;
@@ -84,7 +88,8 @@ public:
     void Sync(GSSyncReason r) override { put(R_SYNC, &r, sizeof r); m_inner->Sync(r); }
     PresentationFrame Present(const GSPresentationRequest &q) override
     {
-        if (m_file && !m_started && m_presents >= m_from)
+        static const bool byTick = std::getenv("TS2_GSREC_TICK") != nullptr; if (byTick) return m_inner->Present(q);   // (the markers of the GS calls start and end it)
+        if (m_file && !m_ended && !m_started && m_presents >= m_from)
         {   // start: the whole VRAM as it is now (the backend finished everything before)
             m_inner->Sync(GSSyncReason::DebugReadback);
             std::vector<uint8_t> v; m_inner->SnapshotVram(v);
@@ -98,7 +103,7 @@ public:
             if (!f.pixels.empty()) std::memcpy(buf.data() + sizeof q + 8, f.pixels.data(), f.pixels.size());
             put(R_PRESENT, buf.data(), static_cast<uint32_t>(buf.size()));
             std::fflush(m_file);
-            if (++m_recorded >= m_frames) { std::fclose(m_file); m_file = nullptr; std::fprintf(stderr, "[gsrec] %llu frames recorded\n", (unsigned long long)m_recorded); }
+            if (++m_recorded >= m_frames) { m_ended = true; std::fprintf(stderr, "[gsrec] %llu frames recorded\n", (unsigned long long)m_recorded); }
         }
         if (m_file && (m_presents % 600u) == 0u) std::fprintf(stderr, "[gsrec] present %llu\n", (unsigned long long)m_presents);
         ++m_presents;
@@ -120,7 +125,7 @@ public:
     GSTransferSnapshot GetTransferSnapshot() const override { return m_inner->GetTransferSnapshot(); }
 
 private:
-    bool on() const { return m_file && m_started; }
+    bool on() const { return m_file && m_started && !m_ended; }
     void put(uint8_t type, const void *p, uint32_t n)
     {
         if (!on()) return;
@@ -131,5 +136,5 @@ private:
     std::FILE *m_file = nullptr;
     uint8_t *m_vram = nullptr; uint32_t m_vramSize = 0;
     unsigned long long m_from = 0, m_frames = 300, m_presents = 0, m_recorded = 0;
-    bool m_started = false;
+    bool m_started = false; std::atomic<bool> m_ended{false};
 };

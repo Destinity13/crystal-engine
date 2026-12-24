@@ -16,6 +16,7 @@
 #include "runtime/gs/ts2gs_core.h"
 #include "runtime/gs/ts2gs_interp.h"
 
+#include <map>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -33,6 +34,7 @@
 #include <array>
 #include <chrono>
 
+extern std::atomic<uint64_t> g_ps2xDetVsync;   // EeScheduler.cpp: the game's VBlank counter
 class GSGpuBackend final : public GSRasterBackend
 {
 public:
@@ -55,8 +57,8 @@ public:
                 if (m_snapBuf[0].init(shaderDir()) && m_snapBuf[1].init(shaderDir()) && m_mid.init(shaderDir()))
                 {
                     m_snapBuf[0].timing = m_snapBuf[1].timing = m_mid.timing = false;
-                    m_hz = std::max(60u, hzWanted()); interpOn().store(true);
-                    std::fprintf(stderr, "[ts2gs] in-between frames: %u Hz (%u per logic frame)\n", m_hz, inBetweens());
+                    m_hz = std::max(60u, hzWanted()); m_hzWant = m_hz.load(); hzState().store(1); interpOn().store(true);
+                    std::fprintf(stderr, "[ts2gs] in-between frames: %u Hz (%u per logic frame)\n", m_hz.load(), inBetweens());
                     m_pacer = std::thread([this] { pace(); });
                 }
                 else std::fprintf(stderr, "[ts2gs] in-between frames: second renderer did not start, off\n");
@@ -65,8 +67,33 @@ public:
             if (good) run();
         });
         m_ok = ok.get();
-        if (!m_ok) { m_thread.join(); std::fprintf(stderr, "[ts2gs] GPU renderer did not start\n"); }
-        else { std::fprintf(stderr, "[ts2gs] GPU renderer running\n"); s_stageInst.store(this, std::memory_order_release); }
+        if (!m_ok)
+        {
+            m_thread.join(); std::fprintf(stderr, "[ts2gs] GPU renderer did not start\n");
+            // 22 Dec 2026 (code review, j5229: the fallback drew 0.5-0.9 pictures/s for 7.5 minutes with no word on screen, and
+            // the resolution guard stored a limit for this card from it): the fallback is not this renderer at a resolution
+            // step, so nothing is learned from it (scale back to 1 = guard off), and the player gets a line on screen once
+            // the window is there (gs_frontend.cpp).
+            ts2gs::GpuGs::scaleNow().store(1); failed().store(true);
+        }
+        else
+        {
+            std::fprintf(stderr, "[ts2gs] GPU renderer running\n"); s_stageInst.store(this, std::memory_order_release);
+            {   // 22 Dec 2026: one block with what a bug report needs (version, edition, the settings that change the renderer's path)
+                const char *v = std::getenv("TS2_VERSION"), *ed = std::getenv("PS2XGS_EDITION"), *ser = std::getenv("PS2XGS_SERIAL"), *ws = std::getenv("TS2_WIDESCREEN");
+                std::fprintf(stderr, "[diag] Crystal Cut %s | edition %s | serial %s | widescreen %s\n", v && *v ? v : "?", ed && *ed ? ed : "?", ser && *ser ? ser : "?", ws && *ws ? ws : "?");
+                static const char *keys[][2] = {{"eigene_aufloesung", "render_scale"}, {"aufloesung", "resolution"}, {"texturqualitaet", "texture_quality"}, {"kantenglaettung", "anti_aliasing"},
+                    {"fenster_hz", "display_rate"}, {"zwischenbilder", "frame_generation"}, {"fsr", "fsr"}, {"vsync", "vsync"}, {"texturfilter", "texture_filter"}, {"anisotrop", "anisotropic"},
+                    {"trilinear", "trilinear"}, {"alles_frei", "unlock_all"}, {"fxaa", "fxaa"}, {"cas", "cas"}};
+                std::string z = "[diag] settings (-1 = not set):";
+                for (const auto &k : keys) { z += " "; z += k[1]; z += "="; z += std::to_string(ts2gs::GpuGs::einstellung(k[0], k[1])); }
+                std::fprintf(stderr, "%s\n", z.c_str());
+                std::string sw;   // research switches set from outside change the path: a report must show them
+                for (const char *e : {"TS2_GS_HWSPEC", "TS2_GS_FBCOPY", "TS2_GS_DTC1", "TS2_GS_DTCMENU", "TS2_GS_CLUTSTREAM", "TS2_GS_PRESENT_WAIT", "TS2_GS_DL_NOWAIT", "TS2_GS_HWVARY", "TS2_GS_SCALE", "TS2_GS_HZ", "TS2_GS_FSR", "TS2_GS_MSAA"})
+                    if (const char *x = std::getenv(e); x && *x) { sw += " "; sw += e; sw += "="; sw += x; }
+                std::fprintf(stderr, "[diag] switches set:%s\n", sw.empty() ? " none" : sw.c_str());
+            }
+        }
     }
     ~GSGpuBackend() override
     {
@@ -78,6 +105,17 @@ public:
         if (m_pacer.joinable()) { { std::lock_guard<std::mutex> l(m_showMx); m_showQuit = true; } m_showCv.notify_all(); m_pacer.join(); }
     }
     bool ok() const { return m_ok; }
+    static std::atomic<bool> &failed() { static std::atomic<bool> f{false}; return f; }   // the GPU renderer did not start (fallback draws)
+#if !defined(__ANDROID__)
+    // 22 Dec 2026: TS2_GS_PREPARE=1 (main.cpp): only the renderer core, no game, no window: builds the specialised draw
+    // shaders that are not on disk yet (ts2gs_core.h hwSpecPrepare) and returns its result
+    static int prepareShaders()
+    {
+        auto *g = new ts2gs::GpuGs();   // (lives until the process ends a moment later)
+        if (!ts2gs::initGpu() || !g->init(shaderDir())) { std::fprintf(stderr, "[ts2gs] shader preparation: the renderer did not start\n"); std::printf("PREP failed\n"); std::fflush(nullptr); return 3; }
+        return g->hwSpecPrepare();
+    }
+#endif
 
     void Initialize(uint8_t *vram, uint32_t vramSize) override
     {
@@ -90,12 +128,105 @@ public:
         m_dirty = false;
     }
     void Reset() override { push([this] { if (m_hz) m_ifCur.note(12, 0); m_gpu.reset(); }); m_helper.Reset(); }
-    // primitives are collected in blocks (one queue entry per 1024, not one heap object per primitive)
+    // 23 Dec 2026 (code check): the low stimulus settings "muzzle flash" (bridge option 46) and "explosions" (option 63) lived in
+    // PCSX2's GSState. That one draws nothing since the own renderer is the only one, so both sliders did nothing any more.
+    // Same rule as there: a texture is recognised by the FNV-1a hash of its finished upload, wherever a level puts it, and its
+    // sprites are faded. With both at 100 % (the default) nothing is hashed and nothing is looked up.
+    // TS2_GS_DIMM="<hash>:<percent>,..." = more textures (research), TS2_GS_DIMM_LOG=1 = every finished upload in the log.
+    struct Dimm
+    {
+        struct Regel { uint64_t h; int opt, pct; mutable uint32_t n = 0u; };
+        struct Bild { uint64_t h; uint32_t ende; };
+        std::vector<Regel> regeln; std::map<uint32_t, Bild> stand;   // GS address of an upload -> hash of its bytes, first address after it
+        uint64_t h = 0u; uint32_t rest = 0u, dbp = 0u, ende = 0u, n = 0u, gezaehlt = 0u; bool an = false, log = false;
+        Dimm()
+        {
+            log = std::getenv("TS2_GS_DIMM_LOG") != nullptr;
+            if (const char *e = std::getenv("TS2_GS_DIMM"))
+                for (const char *p = e; *p;)
+                {
+                    char *z = nullptr; const uint64_t v = std::strtoull(p, &z, 16); int pct = 100;
+                    if (z && *z == ':') { pct = std::atoi(z + 1); while (*z && *z != ',') ++z; }
+                    if (v) regeln.push_back({v, -1, std::clamp(pct, 0, 100)});
+                    p = z && *z == ',' ? z + 1 : "";
+                }
+            // muzzle flashes: dual pistols, story start weapon, shotgun, rifle / SMG, plasma pistol; the last three are tracers
+            for (const uint64_t v : {0xefd007cd778ef1b1ull, 0xbe236604a0063f3eull, 0x5ebdfdccd74b2e9full, 0xf3598cef6f08eabcull, 0x0b81789e47133198ull,
+                                     0x74241806e3fdfbd9ull, 0x4b85e317882e2683ull, 0x45aeff58c8e19090ull}) regeln.push_back({v, 46, 100});
+            // explosions: the full-screen flash, the fireball and the smoke clouds
+            for (const uint64_t v : {0x548d568eeb00ea82ull, 0x3d1d039ce90ae5c3ull, 0x96093c7bd618b32cull, 0xd85513b8f6d1a82bull, 0x51dc455dbc467edfull,
+                                     0x87993a6f849552f0ull, 0xd45e886e2c865792ull, 0xa720b0844efd241dull, 0x3bacdc9f38875fb9ull}) regeln.push_back({v, 63, 100});
+        }
+        void start(const GSTransferCommand &c)   // host -> local transfer begins
+        {
+            if ((n++ & 255u) == 0u)
+            {   // the settings, every 256 uploads (a few frames)
+                bool a = log; auto *opt = ts2gs::repl::Manager::optFn(); int alt[2] = {-1, -1};
+                for (auto &x : regeln)
+                {
+                    if (x.opt >= 0 && opt) { int &w = alt[x.opt == 46 ? 0 : 1]; if (w < 0) { w = std::clamp(opt(x.opt, 100), 0, 100); if (w != x.pct) std::fprintf(stderr, "[ts2gs] low stimulus: %s %d %%\n", x.opt == 46 ? "muzzle flash" : "explosions", w); } x.pct = w; }
+                    a = a || x.pct < 100;
+                }
+                if (an && !a) stand.clear();
+                an = a;
+            }
+            rest = 0u; if (!an) return;
+            const uint32_t psm = c.bitbltbuf.dpsm;
+            const uint32_t bpp = psm == GS_PSM_CT32 || psm == GS_PSM_Z32 ? 32u : psm == GS_PSM_CT24 || psm == GS_PSM_Z24 ? 24u : psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S ? 16u
+                               : psm == GS_PSM_T8 || psm == GS_PSM_T8H ? 8u : psm == GS_PSM_T4 || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH ? 4u : 0u;
+            rest = std::min<uint32_t>(((uint32_t(c.trxreg.rrw) * bpp) >> 3) * uint32_t(c.trxreg.rrh), 4u << 20);
+            dbp = c.bitbltbuf.dbp; h = 1469598103934665603ull; ende = dbp + std::max(1u, (rest + 255u) / 256u);
+        }
+        void daten(const uint8_t *d, uint32_t len)
+        {
+            if (!rest) return;
+            const uint32_t k = std::min(rest, len);
+            for (uint32_t i = 0; i < k; ++i) { h ^= d[i]; h *= 1099511628211ull; }
+            rest -= k; if (rest) return;
+            // what lay there before is gone (whole or in part): its hash must not count any more
+            for (auto it = stand.begin(); it != stand.end() && it->first < ende;) { if (it->second.ende > dbp) it = stand.erase(it); else ++it; }
+            stand[dbp] = {h, ende};
+            if (log) std::fprintf(stderr, "[ts2gs] upload to %05x: hash %016llx\n", dbp, static_cast<unsigned long long>(h));
+        }
+        int prozent(uint32_t tbp) const
+        {
+            const auto it = stand.find(tbp); if (it == stand.end()) return 100;
+            for (const auto &x : regeln) if (x.h == it->second.h) { ++x.n; return x.pct; }
+            return 100;
+        }
+        std::string bericht() const
+        {
+            std::string z; char b[48];
+            for (const auto &x : regeln) if (x.n) { std::snprintf(b, sizeof b, " %s %08x:%u", x.opt == 46 ? "muzzle" : x.opt == 63 ? "explosion" : "test", unsigned(x.h >> 32), x.n); z += b; }
+            return z;
+        }
+    } m_dimm;   // (only the thread that parses the GS packets touches it)
     void Submit(const GSPrimitiveBatch &b) override
+    {
+        if (m_dimm.an && b.state.prim.tme)
+            if (const int pz = m_dimm.prozent(b.state.context.tex0.tbp0); pz < 100)
+            {
+                GSPrimitiveBatch d = b;
+                // blended with the source alpha: fade through alpha, the sprite becomes see-through (scaling the colour would turn it
+                // into a dark star). Otherwise (added with a fixed factor) scale the colour.
+                const bool as = b.state.prim.abe && ((b.state.context.alpha >> 4) & 3u) == 0u;
+                for (uint32_t i = 0; i < std::min<uint32_t>(b.vertexCount & 0x7Fu, uint32_t(d.vertices.size())); ++i)
+                {
+                    auto &v = d.vertices[i];
+                    if (as) v.a = uint8_t(v.a * pz / 100);
+                    else { v.r = uint8_t(v.r * pz / 100); v.g = uint8_t(v.g * pz / 100); v.b = uint8_t(v.b * pz / 100); }
+                }
+                if (m_dimm.gezaehlt++ % 3000u == 0u) std::fprintf(stderr, "[ts2gs] low stimulus: %u sprites faded so far, by texture:%s\n", m_dimm.gezaehlt, m_dimm.bericht().c_str());
+                submitEins(d); return;
+            }
+        submitEins(b);
+    }
+    // primitives are collected in blocks (one queue entry per 1024, not one heap object per primitive)
+    void submitEins(const GSPrimitiveBatch &b)
     {
         // 12 Dec 2026 (user: "why do we still render player 1 hidden on player 2's PC"): in online co-op the other players'
         // views must still run on the game side (drawing them changes game state: j3588 desynced without), but what they
-        // send to the GS only ever reaches the one pixel corner scissor 511,447 (ps2xKoopSciFix). Those primitives are
+        // send to the GS only ever reaches the one pixel scissor 511,447 (ps2xKoopMarkenFix). Those primitives are
         // dropped here, before the renderer sorts or draws them: the game computes the same, the renderer does only the
         // own view. TS2_KOOP_GSDROP=0 = draw them as before.
         {
@@ -103,7 +234,7 @@ public:
             static const bool drop = [] { const char *e = std::getenv("TS2_KOOP_GSDROP"); return !(e && *e == '0'); }();
             const auto &sc = b.state.context.scissor;
             if (drop && sc.x0 == 511 && sc.x1 == 511 && sc.y0 == 447 && sc.y1 == 447 && g_ps2xKoopVersteckTick.load(std::memory_order_relaxed) != 0u)
-            { ++m_koopDropped; return; }
+            { ++m_koopDropped; m_runBreak = true; return; }   // (draw-state runs: the batch after a dropped one must not count as "same as the one before")
         }
         // 16 Dec 2026 (profiler j4680: lock and unlock per primitive were ~9 % of the parse thread): primitives are collected
         // in a buffer only the parse thread touches and handed over under the lock in blocks of 128 (and before every
@@ -113,17 +244,19 @@ public:
         {
             if (m_stage.capacity() < 128u) m_stage.reserve(128u);
             m_stage.push_back(b);
+            if (m_runBreak) { m_runBreak = false; m_stage.back().vertexCount &= 0x7Fu; }
             m_dirty = true;
-            if (m_stage.size() < 128u) return;
+            if (m_stage.size() + m_stageClut.size() < 128u) return;
             std::lock_guard<std::mutex> l(m_mx);
             moveStageLocked();
             if (m_batchBuf.size() >= 1024u) { enqueueBatchesLocked(); wake = m_waiting; }
-            else wake = m_waiting && m_q.empty();   // an idle GL thread takes what is there
+            else { wake = (m_waiting || m_jobWait) && m_q.empty(); if (wake && clutStream()) m_kick = true; }   // an idle GL thread takes what is there
         }
         else
         {
             std::lock_guard<std::mutex> l(m_mx);
             m_batchBuf.push_back(b);
+            if (m_runBreak) { m_runBreak = false; m_batchBuf.back().vertexCount &= 0x7Fu; }
             if (m_batchBuf.size() >= 1024u) { enqueueBatchesLocked(); wake = m_waiting; }
         }
         m_dirty = true;
@@ -141,20 +274,47 @@ public:
     static void flushStageThread()
     {
         GSGpuBackend *g = s_stageInst.load(std::memory_order_acquire);
-        if (!g || !t_stageThread || g->m_stage.empty()) return;
+        if (!g || !t_stageThread || (g->m_stage.empty() && g->m_stageClut.empty())) return;
         bool wake;
-        { std::lock_guard<std::mutex> l(g->m_mx); g->moveStageLocked(); wake = g->m_waiting; }
+        // (21 Dec 2026: the palette loads no longer arrive as commands of their own, which used to wake the GL thread all the
+        // time; without m_kick it only looked every 1 ms and the game waited 70 ms/s for its read-backs, j5172)
+        { std::lock_guard<std::mutex> l(g->m_mx); g->moveStageLocked(); wake = g->m_waiting || g->m_jobWait; if (wake && clutStream()) g->m_kick = true; }
         if (wake) g->m_cv.notify_one();
     }
     // the parse thread's collected primitives into the shared block (m_mx held)
     void moveStageLocked()
     {
+        if (m_stage.empty() && m_stageClut.empty()) return;
+        // palette loads collected between the primitives keep their place: index into the shared block
+        const uint32_t base = uint32_t(m_batchBuf.size());
+        for (auto &e : m_stageClut) { e.at += base; m_batchClut.push_back(e); }
+        m_stageClut.clear();
         if (m_stage.empty()) return;
-        if (m_batchBuf.empty()) { m_batchBuf.swap(m_stage); }
+        // (21 Dec 2026: swapping when m_batchBuf already holds a full-size buffer handed the small stage buffer over and
+        // made the next cut reserve 350 KB again; with TS2_GS_SMALLBLOCK the entries are copied into the big buffer instead)
+        static const bool small = [] { const char *e = std::getenv("TS2_GS_SMALLBLOCK"); return !(e && *e == '0'); }();
+        if (m_batchBuf.empty() && !(small && m_batchBuf.capacity() >= 1024u)) { m_batchBuf.swap(m_stage); }
         else { m_batchBuf.insert(m_batchBuf.end(), m_stage.begin(), m_stage.end()); }
         m_stage.clear();
     }
-    void LoadClut(const GSTex0Reg &t, const GSTexClutReg &c) override { push([this, t, c] { if (m_hz) { m_ifCur.note(3, uint32_t(m_ifCur.cluts.size())); m_ifCur.cluts.push_back({t, c}); } m_gpu.loadClut(t, c); }); }
+    // 21 Dec 2026 (GTX 1050 laptop, menus 34-38 fps, levels 60): every TEX0 write came here and was handed to the GL thread
+    // as a command of its own: a lock, a heap-allocated job and a cut of the open primitive block per write. The menus write
+    // ~4500 palettes a frame (one per binary digit / glow sprite), so the parse thread was 90 % busy on a laptop CPU. Now
+    // writes that cannot load anything (no indexed texture, CLD 0) are dropped here (the GL side ignored them already),
+    // and on the parse thread the loads go into the primitive stream at their place (no lock, no job, no cut).
+    // TS2_GS_CLUTSTREAM=0 = the old way.
+    struct ClutCmd { uint32_t at; GSTex0Reg t; GSTexClutReg c; };
+    static bool clutStream() { static const bool on = [] { const char *e = std::getenv("TS2_GS_CLUTSTREAM"); return !(e && *e == '0'); }(); return on; }
+    void doClut(const GSTex0Reg &t, const GSTexClutReg &c) { if (m_hz) { m_ifCur.note(3, uint32_t(m_ifCur.cluts.size())); m_ifCur.cluts.push_back({t, c}); } m_gpu.loadClut(t, c); }
+    void LoadClut(const GSTex0Reg &t, const GSTexClutReg &c) override
+    {
+        if (clutStream())
+        {
+            if (!ts2gs::isIndexed(t.psm) || t.cld == 0u || t.cld > 5u) return;   // ts2gs loadClut returns at once for these
+            if (t_stageThread) { m_stageClut.push_back({uint32_t(m_stage.size()), t, c}); m_dirty = true; return; }
+        }
+        push([this, t, c] { doClut(t, c); });
+    }
     void BeginTransfer(const GSTransferCommand &c) override
     {
         if (c.direction == 1u)
@@ -171,6 +331,15 @@ public:
             // taken from the same visibility test of the frame before (several tests per frame at 2x-4x: flares vanished)
             entry->key = (uint64_t(c.bitbltbuf.sbp) << 50) ^ (uint64_t(c.bitbltbuf.sbw) << 44) ^ (uint64_t(c.bitbltbuf.spsm) << 38) ^
                          (uint64_t(c.trxpos.ssax) << 27) ^ (uint64_t(c.trxpos.ssay) << 16) ^ (uint64_t(c.trxreg.rrw) << 8) ^ uint64_t(c.trxreg.rrh);
+            {   // 22 Dec 2026 late: TS2_GS_DLLOG=n lists n read-backs (what they read, and whether the same one is in the history)
+                static int left = [] { const char *e = std::getenv("TS2_GS_DLLOG"); return e ? std::atoi(e) : 0; }();
+                if (left > 0)
+                {
+                    --left; bool same = false; for (const auto &h : m_dlHist) if (h->key == entry->key) same = true;
+                    std::fprintf(stderr, "[dl] read-back: buffer %u width %u format %u at %u,%u size %ux%u | the same one in the last %zu: %s\n", unsigned(c.bitbltbuf.sbp), unsigned(c.bitbltbuf.sbw),
+                                 unsigned(c.bitbltbuf.spsm), unsigned(c.trxpos.ssax), unsigned(c.trxpos.ssay), unsigned(c.trxreg.rrw), unsigned(c.trxreg.rrh), m_dlHist.size(), same ? "yes" : "no");
+                }
+            }
             if (dlLate()) { m_dlHist.push_back(entry); while (m_dlHist.size() > 8u) m_dlHist.pop_front(); }
             push([this, done, c, entry] {
                 static const bool cpuPath = std::getenv("TS2_GS_DL_CPU") != nullptr;   // tests: the old way (whole memory + CPU)
@@ -181,7 +350,7 @@ public:
                     while (!m_dlAsync.empty() && m_dlAsync.size() + 1u >= ts2gs::GpuGs::kRb) pollDownloads(true);
                     const int k = m_gpu.downloadStart(c, entry->bytes);
                     if (k >= 0) { m_dlAsync.push_back({k, entry, done}); return; }
-                    if (k == -2) { entry->fast = true; done->set_value(); return; }
+                    if (k == -2) { entry->fast = true; entry->tDone = std::chrono::steady_clock::now(); done->set_value(); return; }
                 }
                 m_dlFast = !cpuPath && m_gpu.downloadRect(c, m_dlBytes);
                 static const bool check = std::getenv("TS2_GS_DL_CHECK") != nullptr;   // tests: GPU read-out == CPU path?
@@ -209,6 +378,7 @@ public:
                     m_dlHelper.Initialize(m_dlBack.data(), static_cast<uint32_t>(m_dlBack.size()));
                     m_dlHelper.BeginTransfer(c);
                 }
+                entry->tDone = std::chrono::steady_clock::now();
                 done->set_value();
                 static const uint32_t statN = [] { const char *e = std::getenv("TS2_GS_STATS_N"); return e && std::atoi(e) > 0 ? uint32_t(std::atoi(e)) : 300u; }();
                 if (m_gpu.timing && ++m_statN % statN == 0u)
@@ -224,6 +394,7 @@ public:
             }, false, true);   // urgent: the game reads these bytes soon
             return;
         }
+        if (c.direction == 0u) m_dimm.start(c);
         push([this, c] { if (m_hz) { m_ifCur.note(4, uint32_t(m_ifCur.transfers.size())); m_ifCur.transfers.push_back(c); } m_gpu.beginTransfer(c); });
         std::lock_guard<std::recursive_mutex> l(m_mirrorMx);
         m_helper.BeginTransfer(c);   // keeps the transfer state (TRXDIR progress) the frontend asks for
@@ -234,6 +405,7 @@ public:
     }
     void UploadImage(const uint8_t *d, uint32_t n) override
     {
+        m_dimm.daten(d, n);
         std::vector<uint8_t> v(d, d + n);
         {
             std::lock_guard<std::recursive_mutex> l(m_mirrorMx);
@@ -333,6 +505,22 @@ public:
                         std::fprintf(stderr, "[ts2gs] frames %llu | per frame: gpu ops %.2f ms, gpu raster %.2f ms, passes %.1f, prims %.0f, cpu submit %.2f ms, cpu flush %.2f ms | worst gap %.1f ms\n",
                                      (unsigned long long)n, (gOps - o0) / double(n), (m_gpu.gpuRasterMs - r0) / double(n), double(m_gpu.passes - p0) / double(n), double(m_gpu.prims - pr0) / double(n),
                                      (m_gpu.cpuSubmitMs - s0) / double(n), (m_gpu.cpuFlushMs - f0) / double(n), worst);
+                        {   // 21 Dec 2026: GPU time per frame of the hardware path (timer queries; the line above only times the compute raster)
+                            static double hd0 = 0, hs0 = 0, hm0[3] = {0, 0, 0}, pp0 = 0;
+                            std::fprintf(stderr, "[ts2gs]   GPU time per frame: hw draws %.2f ms, hw sync %.2f ms, hw misc %.2f/%.2f/%.2f ms, present %.2f ms\n",
+                                         (m_gpu.gpuHwDrawMs - hd0) / double(n), (m_gpu.gpuHwSyncMs - hs0) / double(n), (m_gpu.gpuHwMiscMs[0] - hm0[0]) / double(n),
+                                         (m_gpu.gpuHwMiscMs[1] - hm0[1]) / double(n), (m_gpu.gpuHwMiscMs[2] - hm0[2]) / double(n), (m_gpu.gpuPresMs - pp0) / double(n));
+                            hd0 = m_gpu.gpuHwDrawMs; hs0 = m_gpu.gpuHwSyncMs; for (int k = 0; k < 3; ++k) hm0[k] = m_gpu.gpuHwMiscMs[k]; pp0 = m_gpu.gpuPresMs;
+                            if (ts2gs::GpuGs::drawProf() && !m_gpu.drawBy.empty())
+                            {   // the hardware draws by kind, most GPU time first (blend word, +afail/zread/zwrite/amask flags)
+                                std::vector<std::pair<uint32_t, std::array<double, 4>>> v(m_gpu.drawBy.begin(), m_gpu.drawBy.end());
+                                std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second[0] > b.second[0]; });
+                                for (size_t k = 0; k < v.size() && k < 8; ++k)
+                                    std::fprintf(stderr, "[ts2gs]     draws kind %05X: %.3f ms, %.0f draws, %.0f prims, %.2f Mpx per frame (%.1f ns/px)\n", v[k].first, v[k].second[0] / double(n),
+                                                 v[k].second[3] / double(n), v[k].second[1] / double(n), v[k].second[2] / double(n), v[k].second[2] > 0 ? v[k].second[0] * 1e6 / (v[k].second[2] * 1e6) * 1e3 / 1e3 * 1.0 : 0.0);
+                                m_gpu.drawBy.clear();
+                            }
+                        }
                         std::fprintf(stderr, "[ts2gs] frame gaps: >17.5 ms %llu, >25 ms %llu, >34 ms %llu\n", (unsigned long long)g18, (unsigned long long)g25, (unsigned long long)g34); g18 = g25 = g34 = 0;
                         { static uint64_t kd0 = 0; const uint64_t kd = m_koopDropped.load(); if (kd != kd0) std::fprintf(stderr, "[ts2gs]   hidden co-op view primitives dropped per frame: %.0f\n", double(kd - kd0) / double(n)); kd0 = kd; }
                         std::fprintf(stderr, "[ts2gs]   pass ends per frame: reads drawn %.1f, draws over read %.1f, alias %.1f, memory ops %.1f, feedback prims %.1f (batched %.1f), 1:1 redraws %.1f\n",
@@ -384,7 +572,7 @@ public:
                             call([&] { da = m_gpu.sharedPoll(m_shSlot, true, sw, sh); });
                             if (da && sw && sh)
                             {
-                                ts2gs::sharedReadyFn()(m_shSlot, int(sw), int(sh));
+                                ts2gs::sharedReadyFn()(m_shSlot, int(sw), int(sh)); healthShown().fetch_add(1, std::memory_order_relaxed);
                                 {   // 19 Dec 2026 (user: flicker, stuttering mouse on a 240 Hz screen): TS2_GS_STATS counts the hand-overs to the
                                     // window here (zero copy): gaps between them over 17.5 / 20 / 34 ms, and the spread around 16.67 ms
                                     static const bool pst = std::getenv("TS2_GS_STATS") != nullptr;
@@ -544,10 +732,12 @@ public:
             static const bool gleich = [] { const char *v = std::getenv("TS2_GS_DL_KEY"); return !(v && *v == '0'); }();
             const uint64_t k = m_dlHist.back()->key;
             for (size_t i = m_dlHist.size() - 1u; i-- > 0u;) if (!gleich || m_dlHist[i]->key == k) { e = m_dlHist[i]; break; }
+            const bool own = !e;
             if (!e) e = m_dlHist.back();
             const auto w0 = std::chrono::steady_clock::now();
             e->ready.wait();
-            m_waitMs = m_waitMs.load() + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+            { const double w = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count(); m_waitMs = m_waitMs.load() + w;
+              dlNote(own, w, std::chrono::duration<double, std::milli>(w0 - e->t0).count(), std::chrono::duration<double, std::milli>(e->tDone - e->t0).count()); }
             if (e->fast)
             {
                 const size_t n = std::min<size_t>(maxBytes, e->bytes.size());
@@ -624,19 +814,61 @@ private:
 #endif
         return dir + "/gs_shaders";
     }
+    // 22 Dec 2026, draw-state runs (gs_frontend.cpp, ps2xrun): bit 0x80 of vertexCount = "the same draw state as the batch
+    // handed in before this one". The renderer then takes its cached state without comparing; everything else that looks
+    // at a batch (in-between frames) gets the plain count.
+    bool m_runBreak = false;   // parse thread only (Submit)
+    void drawBatch(const GSPrimitiveBatch &b)
+    {
+        const bool same = (b.vertexCount & 0x80u) != 0u;
+        if (m_hz)
+        {
+            if (same) { GSPrimitiveBatch c = b; c.vertexCount &= 0x7Fu; interpPrim(c); }
+            else interpPrim(b);
+        }
+        m_gpu.lastWasFeedback = false; m_gpu.submit(b, same ? 2 : 1);
+    }
     void enqueueBatchesLocked()
     {
-        if (m_batchBuf.empty()) return;
+        if (m_batchBuf.empty() && m_batchClut.empty()) return;
+        std::shared_ptr<std::vector<ClutCmd>> cl;
+        if (!m_batchClut.empty()) { cl = std::make_shared<std::vector<ClutCmd>>(); cl->swap(m_batchClut); }
         // 16 Dec 2026 (CPU study): a block of 1024 primitives is ~350 KB, above malloc's mmap threshold, so every block was a
         // fresh mmap (page faults while the parse thread filled it) and a munmap on the GL thread. Blocks are recycled now.
         static const bool pool = [] { const char *e = std::getenv("TS2_GS_BATCHPOOL"); return e && *e == '1'; }();   // measured 16 Dec (j4647): no gain, off by default
         std::shared_ptr<std::vector<GSPrimitiveBatch>> v;
-        if (pool && !m_batchPool.empty()) { v = std::move(m_batchPool.back()); m_batchPool.pop_back(); }
-        else v = std::make_shared<std::vector<GSPrimitiveBatch>>();
-        v->swap(m_batchBuf);   // m_batchBuf gets the recycled block's capacity
-        if (m_batchBuf.capacity() < 1024) m_batchBuf.reserve(1024);
-        m_q.push_back([this, v] {
-            for (const auto &b : *v) { if (m_hz) interpPrim(b); m_gpu.lastWasFeedback = false; m_gpu.submit(b); }
+        // 21 Dec 2026 (GTX 1050 laptop, menus at 34-38 fps while levels run at 60): every palette load, transfer or other
+        // command cuts the open block, and the menus load ~4500 palettes a frame (the binary digits, the frame glow). Each
+        // cut handed the whole 1024-entry block (~350 KB) to the GL thread and reserved a fresh one: ~4500 allocations of
+        // 350 KB a frame (mmap and munmap on Linux, VirtualAlloc/VirtualFree on Windows, page faults, TLB flushes on all
+        // cores). A short block is now copied out at its real size and the big buffer stays with the parse side.
+        // TS2_GS_SMALLBLOCK=0 = the old way.
+        static const bool small = [] { const char *e = std::getenv("TS2_GS_SMALLBLOCK"); return !(e && *e == '0'); }();
+        if (small && !pool && m_batchBuf.size() < 256u)
+        {
+            v = std::make_shared<std::vector<GSPrimitiveBatch>>(m_batchBuf.begin(), m_batchBuf.end());
+            m_batchBuf.clear();
+            if (m_batchBuf.capacity() < 1024) m_batchBuf.reserve(1024);
+        }
+        else
+        {
+            if (pool && !m_batchPool.empty()) { v = std::move(m_batchPool.back()); m_batchPool.pop_back(); }
+            else v = std::make_shared<std::vector<GSPrimitiveBatch>>();
+            v->swap(m_batchBuf);   // m_batchBuf gets the recycled block's capacity
+            if (m_batchBuf.capacity() < 1024) m_batchBuf.reserve(1024);
+        }
+        m_q.push_back([this, v, cl] {
+            if (!cl) { for (const auto &b : *v) drawBatch(b); }
+            else
+            {   // palette loads at their place between the primitives
+                size_t ci = 0; const size_t nc = cl->size(), np = v->size();
+                for (size_t i = 0; i < np; ++i)
+                {
+                    while (ci < nc && (*cl)[ci].at <= i) { doClut((*cl)[ci].t, (*cl)[ci].c); ++ci; }
+                    drawBatch((*v)[i]);
+                }
+                for (; ci < nc; ++ci) doClut((*cl)[ci].t, (*cl)[ci].c);
+            }
             if (pool) { v->clear(); std::lock_guard<std::mutex> l(m_mx); if (m_batchPool.size() < 8) m_batchPool.push_back(v); }
         });
     }
@@ -677,10 +909,15 @@ private:
                 std::unique_lock<std::mutex> l(m_mx);
                 if (m_job.active)
                 {   // in-between pictures waiting: draw them when the queue is idle, at the latest 6 ms after the frame
-                    m_cv.wait_for(l, std::chrono::microseconds(500), [this] { return m_quit || !m_q.empty(); });
+                    m_jobWait = true;   // 22 Dec 2026: waiting primitives wake this branch too (they used to arrive behind palette jobs)
+                    m_cv.wait_for(l, std::chrono::microseconds(500), [this] { return m_quit || !m_q.empty() || m_kick; });
+                    m_jobWait = false;
                     const bool ready = m_job.plan.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
                     const bool late = ready && std::chrono::steady_clock::now() - m_job.t0 > std::chrono::milliseconds(3);
                     if ((m_q.empty() && ready) || late) { l.unlock(); finishJob(); continue; }
+                    // 22 Dec 2026 (code review): with the palette loads travelling inside the primitive blocks nothing woke this
+                    // branch for waiting primitives any more (the palette jobs used to); take them like the idle branch does
+                    if (m_q.empty() && clutStream()) enqueueBatchesLocked();
                 }
                 else
                 {
@@ -693,14 +930,14 @@ private:
                         // TS2_GS_DLPOLL_US=200 = the old interval
                         static const int pollUs = [] { const char *e = std::getenv("TS2_GS_DLPOLL_US"); return e ? std::max(50, std::atoi(e)) : 0; }();
                         const int us = pollUs ? pollUs : (dlLate() ? 2000 : 200);
-                        m_cv.wait_for(l, std::chrono::microseconds(us), [this] { return m_quit || m_urgent || m_q.size() >= 32u; });
+                        m_cv.wait_for(l, std::chrono::microseconds(us), [this] { return m_quit || m_urgent || m_kick || m_q.size() >= 32u; });
                     }
                     else
-                    { ++m_thIdle; m_cv.wait_for(l, std::chrono::milliseconds(1), [this] { return m_quit || m_urgent || m_q.size() >= 32u; }); }
+                    { ++m_thIdle; m_cv.wait_for(l, std::chrono::milliseconds(1), [this] { return m_quit || m_urgent || m_kick || m_q.size() >= 32u; }); }
                     m_waiting = false;
                     if (m_q.empty()) enqueueBatchesLocked();   // primitives that came in meanwhile
                 }
-                m_urgent = false;
+                m_urgent = false; m_kick = false;
                 if (m_quit && m_q.empty()) return;
                 if (m_q.empty()) continue;
                 work.swap(m_q);
@@ -712,6 +949,7 @@ private:
                 const auto t1 = st ? std::chrono::steady_clock::now() : t0;
                 m_thWork += std::chrono::duration<double, std::milli>(t1 - t0).count(); m_thJobs += work.size(); ++m_thLoops;
                 work.clear();
+                if (m_hzWant && !m_hz.load(std::memory_order_relaxed)) hzMaybeResume();   // in-between frames paused: time for another try?
                 if (!m_dlAsync.empty()) { pollDownloads(false); if (st) m_thPoll += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count(); }
             }
         }
@@ -733,11 +971,19 @@ private:
     };
     static uint32_t hzWanted() { const char *e = std::getenv("TS2_GS_HZ"); const int v = e ? std::atoi(e) : 0; return v > 60 ? uint32_t(std::min(v, 360)) : 0u; }
     uint32_t inBetweens() const { return std::max(1u, std::min(3u, (m_hz + 30u) / 60u - 1u)); }
+    static double rasterMin(uint32_t hz)
+    {   // the smallest part of the way the grid of this rate asks for (90 Hz: 1/3, 120: 1/2, 144: 1/12, 240: 1/4)
+        static uint32_t f = 0; static double w = 0.5;   // (GL thread only)
+        if (hz == f) return w;
+        const double s = std::min(1.0, std::max(0.25, 60.0 / double(std::max(60u, hz)))); double p = s, m = 1.0;
+        for (int i = 0; i < 400; ++i) { m = std::min(m, p); p += s; while (p > 1.0 + 1e-6) p -= 1.0; }
+        f = hz; w = m; return w;
+    }
     std::vector<uint8_t> m_bigBuf;
     const uint8_t *m_presPtr = nullptr, *m_bigPtr = nullptr; size_t m_presBytes = 0, m_bigBytes = 0;   // 16 Dec: shown pictures (mapped ring slot or the vectors)
     int m_shSlot = -1;   // zero copy: shared slot filled last frame, handed to the bridge when done
     int m_pres[2] = {-1, -1}; uint32_t m_presDim[4] = {0, 0, 0, 0}; int m_pres1 = -1; uint32_t m_pres1Dim[2] = {0, 0}, m_last1Dim[2] = {0, 0};   // 17 Dec: the 1x picture's ring slot (no effects, no upscaling)   // pending read-backs of the shown picture (1x, real size)
-    double m_cadence = 0, m_drawEma = 0; uint64_t m_statBounds = 0, m_statShortBounds = 0, m_statNoJob = 0, m_statIb = 0, m_statThrottled = 0; std::atomic<uint64_t> m_statDropped{0}; std::atomic<uint64_t> m_shownCount{0}; std::chrono::steady_clock::time_point m_statSince = std::chrono::steady_clock::now();
+    double m_cadence = 0, m_drawEma = 0, m_drawRoh = 0, m_rasterPos = 0; std::chrono::steady_clock::time_point m_takt{}; std::atomic<double> m_latNeed{0.0}; uint64_t m_statBounds = 0, m_statShortBounds = 0, m_statNoJob = 0, m_statIb = 0, m_statThrottled = 0; std::atomic<uint64_t> m_statDropped{0}; std::atomic<uint64_t> m_shownCount{0}; std::chrono::steady_clock::time_point m_statSince = std::chrono::steady_clock::now();
 public:
     static std::atomic<bool> &interpOn() { static std::atomic<bool> b{false}; return b; }
     // the in-between pacing showed a picture within the last 100 ms (otherwise the normal 60 Hz picture is shown)
@@ -747,6 +993,7 @@ public:
         return (interpOn().load() || directOn().load()) && now - lastShownMs().load() < 100;
     }
     static std::atomic<bool> &directOn() { static std::atomic<bool> b{false}; return b; }   // 2x / FSR pictures sent at the latch
+    static std::atomic<uint64_t> &healthShown() { static std::atomic<uint64_t> n{0}; return n; }   // 22 Dec 2026: pictures handed to the window, every path ([health] line)
     static std::atomic<int64_t> &lastShownMs() { static std::atomic<int64_t> t{0}; return t; }
     using FrameSink = void (*)(const uint8_t *, int, int, int);
     static std::atomic<FrameSink> &sink() { static std::atomic<FrameSink> s{nullptr}; return s; }
@@ -762,12 +1009,30 @@ private:
         }
         m_ifCur.note(2, uint32_t(m_ifCur.prims.size())); m_ifCur.prims.push_back(b);
     }
+    static bool hzProf() { static const bool v = [] { const char *e = std::getenv("TS2_GS_HZ_PROF"); return e && *e == '1'; }(); return v; }
+    double m_prof[5] = {0, 0, 0, 0, 0};
     void replay(ts2gs::GpuGs &g, const IFrame &f, const ts2gs::InterpPlan *plan, float t)
     {
+        size_t edge = 0;   // edge pieces drawn so far (inBetweenEdge)
+        uint32_t gezeichnet = 0;
         for (const auto &o : f.order)
+        {
+            // 24 Dec 2026 (p75, measured alone at 165 Hz 3x): the game asks for the read-back of the frame before (is a lamp hidden?), and the bytes
+            // were often there already, but nobody looked while this thread drew two or three in-between pictures (9 ms): the game waited up to 24 ms
+            // for them and its frames came unevenly. Look here too (a fence check, no GL state is touched).
+            if ((++gezeichnet & 127u) == 0u && !m_dlAsync.empty()) pollDownloads(false);
             switch (o.first)
             {
-            case 2: if (plan) g.submit(ts2gs::inBetweenPrim(*plan, f.prims[o.second], o.second, t)); else g.submit(f.prims[o.second]); break;
+            case 2: if (plan) ts2gs::inBetweenEdge(g, *plan, f.prims[o.second], o.second, edge, t);
+                    if (!plan) g.submit(f.prims[o.second]);
+                    else if (!hzProf()) g.submit(ts2gs::inBetweenPrim(*plan, f.prims[o.second], o.second, t));
+                    else
+                    {   // TS2_GS_HZ_PROF=1 (tests): where the time of an in-between picture goes
+                        const auto p0 = std::chrono::steady_clock::now(); const GSPrimitiveBatch b = ts2gs::inBetweenPrim(*plan, f.prims[o.second], o.second, t);
+                        const auto p1 = std::chrono::steady_clock::now(); g.submit(b); const auto p2 = std::chrono::steady_clock::now();
+                        m_prof[0] += std::chrono::duration<double, std::milli>(p1 - p0).count(); m_prof[1] += std::chrono::duration<double, std::milli>(p2 - p1).count();
+                    }
+                    break;
             case 3: g.loadClut(f.cluts[o.second].first, f.cluts[o.second].second); break;
             case 4: g.beginTransfer(f.transfers[o.second]); break;
             case 5: g.upload(f.uploads[o.second].data(), uint32_t(f.uploads[o.second].size())); break;
@@ -776,6 +1041,8 @@ private:
             case 12: g.reset(); break;
             default: break;
             }
+        }
+        if (!m_dlAsync.empty()) pollDownloads(false);
     }
     // TS2_GS_DUMPAT=n1,n2,.. + TS2_GS_DUMPDIR (tests): the shown picture of these read-outs as PPM, at its real size
     static void dumpShown(const std::vector<uint8_t> &out, uint32_t w, uint32_t h) { if (out.size() >= size_t(w) * h * 4u) dumpShownPtr(out.data(), w, h); }
@@ -816,18 +1083,59 @@ private:
         m_lastBoundary = now;
         ++m_statBounds; if (dt < 0.010) ++m_statShortBounds;
         if (dt > 0.004 && dt < 0.1) m_period = m_period * 0.9 + dt * 0.1;   // logic frame time (about 1/60 s)
-        if (m_job.active) finishJob();   // (its memory states are about to be reused)
+        // p72: the beat of the logic frames without its jitter (the game swaps a little earlier or later, depending on what it had to do)
+        m_takt += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(std::fabs(m_period * 59.94 - 1.0) < 0.12 ? 1.0 / 59.94 : m_period));
+        { const double ab = std::chrono::duration<double>(now - m_takt).count();
+          if (std::fabs(ab) > 0.4 * m_period) m_takt = now; else m_takt += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(ab * 0.1)); }
+        if (hzAuto() && dt > 0.004 && dt < 0.1)
+        {   // 22 Dec 2026: the game cannot hold 60 with the in-between frames on (see m_hz): pause them
+            if (m_period > 0.0185) ++m_hzSlowN; else if (m_hzSlowN > 0) --m_hzSlowN;
+            // 24 Dec 2026 (p72, Steam Deck 2x at 90 Hz): around the limit the game lost 5 to 10 % of its pictures for many seconds, because fewer
+            // in-between pictures under load let it recover just before the line above counted to its end. The time lost in two seconds decides too.
+            m_verlMs += dt * 1000.0 - 1000.0 / 59.94;
+            if (++m_verlN >= 120) { if (m_verlMs > 100.0 && m_drawEma > 0.5 * m_period * 1000.0) m_hzSlowN = 24; m_verlN = 0; m_verlMs = 0; }
+            if (m_hzSlowN >= 24 || m_hzNutzlos) { hzPause(now); return; }
+        }
+        // (its memory states are about to be reused.) 24 Dec 2026 (p73, Steam Deck, Siberia: the plan took longer than a whole logic frame, the game
+        // waited for it here and fell to half its speed): nobody waits for the plan any more. Not ready yet = only the real picture this time.
+        // (p74, the same night: on a fast PC two frames now and then reach this thread shortly after one another; the plan of the first one, 2 ms of
+        // work, had just begun then and was thrown away for nothing.) A plan that is nearly done is waited for: the usual time of a plan, 10 ms at most.
+        if (m_job.active)
+        {
+            const double soll = m_planEma * 2.0 + 0.5, schon = std::chrono::duration<double, std::milli>(now - m_job.t0).count();
+            const double rest = soll < 10.0 ? soll - schon : 0.0;
+            finishJob(m_job.plan.wait_for(std::chrono::microseconds(rest > 0.0 ? long(rest * 1000.0) : 0l)) != std::future_status::ready);
+        }
+        for (size_t i = 0; i < m_planRest.size();) if (m_planRest[i].wait_for(std::chrono::seconds(0)) == std::future_status::ready) { m_planRest.erase(m_planRest.begin() + long(i)); } else ++i;
+        if (++m_ueberF >= 120u)
+        {   // a third of the plans came too late in two seconds: they only cost time here
+            if (m_ueberN * 3u >= m_ueberF && hzAuto()) m_hzNutzlos = true;
+            m_ueberF = m_ueberN = 0;
+        }
         const int endSlot = m_snapCur ^ 1;
         m_snapBuf[endSlot].copyStateFrom(m_gpu);
         auto cur = std::make_shared<IFrame>(std::move(m_ifCur)); m_ifCur = IFrame{};
-        if (m_hz > 60u && m_haveSnap && m_ifPrev && !m_ifPrev->prims.empty() && !cur->prims.empty() && m_ifPrev->fbp != ~0u)
+        if (m_hzSkipFirst) { m_hzSkipFirst = false; cur->prims.clear(); }   // (after a pause: incomplete frame, its real picture only)
+        const bool paar = m_hz > 60u && m_haveSnap && m_ifPrev && !m_ifPrev->prims.empty() && !cur->prims.empty() && m_ifPrev->fbp != ~0u;
+        if (paar && !m_planRest.empty())
+        {   // p74: an older plan is still being made, so this frame gets none. Its real picture still waits for its normal moment: shown right away it
+            // came a whole logic frame early, the pictures before it were dropped and the next ones left a gap of two logic frames.
+            m_job.A = m_ifPrev; m_job.C = cur; m_job.snapStart = m_snapCur; m_job.snapEnd = endSlot; m_job.t0 = now; m_job.takt = m_takt;
+            m_job.st = std::make_shared<ts2gs::InterpStats>(); m_job.leer = true;
+            std::promise<ts2gs::InterpPlan> v; m_job.plan = v.get_future(); { ts2gs::InterpPlan p; p.ok = false; v.set_value(std::move(p)); }
+            m_job.active = true;
+        }
+        else if (paar)
         {
-            m_job.A = m_ifPrev; m_job.C = cur; m_job.snapStart = m_snapCur; m_job.snapEnd = endSlot; m_job.t0 = now;
+            m_job.leer = false;
+            m_job.A = m_ifPrev; m_job.C = cur; m_job.snapStart = m_snapCur; m_job.snapEnd = endSlot; m_job.t0 = now; m_job.takt = m_takt;
             m_job.st = std::make_shared<ts2gs::InterpStats>();
             auto A = m_job.A, C = cur; auto st = m_job.st;
             m_job.plan = std::async(std::launch::async, [A, C, st] {
                 const auto p0 = std::chrono::steady_clock::now();
-                ts2gs::InterpPlan p = ts2gs::planInBetween(A->prims, C->prims, C->fbp, *st, A->fbp);
+                // 23 Dec 2026 (p57): second planner (ts2gs_interp2.h: one map for the whole world); TS2_GS_HZ_PLAN=1 = the first one (tests)
+                static const bool alt = [] { const char *e = std::getenv("TS2_GS_HZ_PLAN"); return e && *e == '1'; }();
+                ts2gs::InterpPlan p = alt ? ts2gs::planInBetween(A->prims, C->prims, C->fbp, *st, A->fbp) : ts2gs::planInBetween2(A->prims, C->prims, C->fbp, *st, A->fbp);
                 st->blended = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - p0).count());   // (reused: plan time in us)
                 return p; });
             m_job.active = true;
@@ -835,69 +1143,177 @@ private:
         else
         {   // nothing to blend with yet: the real picture right away
             ++m_statNoJob;
-            Shown real; readOut(m_snapBuf[endSlot], *cur, real.px, real.w, real.h); real.due = now;
-            { std::lock_guard<std::mutex> l(m_showMx); m_show.clear(); m_show.push_back(std::move(real)); }
+            Shown real; const bool da = pictureOut(m_snapBuf[endSlot], *cur, real); real.due = now;
+            { std::lock_guard<std::mutex> l(m_showMx); for (Shown &x : m_show) dropShown(x); m_show.clear(); if (da) m_show.push_back(std::move(real)); }
             m_showCv.notify_one();
         }
         m_ifPrev = cur; m_snapCur = endSlot; m_haveSnap = true;
         m_statStepMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count();
     }
-    void finishJob()
+    void finishJob(bool ohnePlan = false)
     {
         m_job.active = false;
         const auto j0 = std::chrono::steady_clock::now();
-        const ts2gs::InterpPlan plan = m_job.plan.get();
-        const ts2gs::InterpStats &st = *m_job.st;
+        ts2gs::InterpPlan plan;
+        if (ohnePlan) { plan.ok = false; m_planRest.push_back(std::move(m_job.plan)); ++m_ueberN; }   // it ends by itself, nothing new is planned until then
+        else plan = m_job.plan.get();
+        const bool leerJob = m_job.leer; m_job.leer = false;
+        if (!ohnePlan && !leerJob) m_planEma = m_planEma * 0.95 + double(m_job.st->blended) / 1000.0 * 0.05;   // (blended: the plan's time in us)
+        else if (ohnePlan) m_planEma = std::max(m_planEma, std::chrono::duration<double, std::milli>(j0 - m_job.t0).count());
+        static const ts2gs::InterpStats leer{}; const ts2gs::InterpStats &st = ohnePlan ? leer : *m_job.st;   // (the late plan still writes its own)
         const IFrame &C = *m_job.C;
         std::vector<Shown> batch;
-        // pictures per logic frame: hz / 60 on average (144 Hz: 2, 2, 3, 2, 3 ... = 2.4), all but the last in between
-        m_cadence += double(m_hz) * m_period;
-        uint32_t pics = std::max(2u, std::min(4u, uint32_t(m_cadence)));
-        m_cadence = std::min(1.0, std::max(0.0, m_cadence - double(pics)));
+        // interpolation (default): F(n-1) -> F(n), the real F(n) last (one logic frame behind).
+        // extrapolation (TS2_GS_HZ_MODE=extra): the real F(n) first, then its motion carried on (no added delay,
+        // wrong for a moment where the motion changes)
+        static const bool extra = [] { const char *e = std::getenv("TS2_GS_HZ_MODE"); return e && std::strcmp(e, "extra") == 0; }();
+        // 24 Dec 2026 (p72, Steam Deck OLED at 90 Hz: 119 pictures/s were made for a 90 Hz screen): the moments of the pictures lie on the
+        // screen's own even grid. Before, a logic frame was cut into 2, 3 or 4 equal parts (90 Hz: always 2 = 120 a second; 144 Hz: 2, 2, 3, 2, 3), so
+        // at 90, 144 and 165 Hz the steps of a motion were of different length and pictures were made that no screen could show.
+        // t = part of the way F(n-1) -> F(n); 90 Hz: 2/3 | 1/3, 1 | 2/3 ... TS2_GS_HZ_RASTER=0 = equal parts as before.
+        static const bool rasterAn = [] { const char *e = std::getenv("TS2_GS_HZ_RASTER"); return !(e && *e == '0'); }();
+        const bool raster = rasterAn && !extra;
+        const double pGitter = std::fabs(m_period * 59.94 - 1.0) < 0.12 ? 1.0 / 59.94 : m_period;   // a single late frame must not shift the grid
         // the in-between pictures must not take the GPU from the game: if drawing them takes too much of a logic frame
         // (high anti-aliasing on a weaker card), fewer per frame, down to none
         const double load = m_drawEma / std::max(1e-3, m_period * 1000.0);
         // what counts is the game: when its frames get longer than 1/60 s (and the drawing is a real part of it),
         // fewer in-between pictures; the drawing time alone is no reason (it includes waiting for the game's own work)
-        const bool slow = m_period > 0.0174, slower = m_period > 0.0185;
-        if ((slow && load > 0.3) || load > 0.9) pics = std::min(pics, 2u);
-        if (slower && load > 0.3) pics = 1u;
-        const uint32_t n = pics - 1u;
-        m_statIb += n; if (pics < uint32_t(std::max(2.0, double(m_hz) * m_period))) ++m_statThrottled;
-        // interpolation (default): F(n-1) -> F(n), the real F(n) last (one logic frame behind).
-        // extrapolation (TS2_GS_HZ_MODE=extra): the real F(n) first, then its motion carried on (no added delay,
-        // wrong for a moment where the motion changes)
-        static const bool extra = [] { const char *e = std::getenv("TS2_GS_HZ_MODE"); return e && std::strcmp(e, "extra") == 0; }();
-        Shown real; readOut(m_snapBuf[m_job.snapEnd], C, real.px, real.w, real.h);
-        if (extra) batch.push_back(std::move(real));
-        for (uint32_t k = 1; k <= n; ++k)
-        {
-            const float t = extra ? 1.f + float(k) / float(n + 1u) : float(k) / float(n + 1u);
-            m_mid.copyStateFrom(m_snapBuf[m_job.snapStart]);
-            replay(m_mid, C, &plan, t);
-            Shown sh; readOut(m_mid, C, sh.px, sh.w, sh.h); batch.push_back(std::move(sh));
+        const bool slow = m_period > 0.0174, slower = m_period > 0.0185, zuViel = (slow && load > 0.3) || load > 0.9;
+        const double loadRoh = m_drawRoh / std::max(1e-3, m_period * 1000.0);   // at the rate of the moment, not "as if at full rate"
+        if (raster)
+        {   // too much for this card: every second or third picture of the screen, evenly, for at least ten seconds (240 -> 120, 165 -> 82) instead
+            // of now and then one less, which makes the motion uneven. Where that would be below 75 (90 Hz): only the pause above.
+            // What decides: the game gets slower, or a third of the pictures is ready after its moment. The drawing time alone says little:
+            // a graphics card with little to do lowers its clock and then needs three times as long for the same picture.
+            if (slow && loadRoh > 0.3) ++m_teilerN;
+            if (++m_teilerF >= 60)
+            {
+                const uint64_t f = m_fertigAll.load(std::memory_order_relaxed), z = m_spaetAll.load(std::memory_order_relaxed), df = f - m_fertigStand, dz = z - m_spaetStand;
+                m_fertigStand = f; m_spaetStand = z; m_teilerF = 0;
+                const bool zuSpaet = df >= 30u && dz * 3u > df;
+                m_teilerSchlecht = zuSpaet || m_teilerN >= 20 ? m_teilerSchlecht + 1 : 0; m_teilerN = 0;
+                if (m_teilerSchlecht >= 2 && m_hz / (m_teiler + 1u) >= 75u)
+                {
+                    ++m_teiler; m_teilerSchlecht = 0; m_teilerRuhe = 0; m_rasterPos = 0;
+                    std::fprintf(stderr, "[ts2gs] in-between frames: %u of %u pictures a second (%llu of the last %llu were late, logic frame %.1f ms)\n", m_hz.load() / m_teiler, m_hz.load(), (unsigned long long)dz, (unsigned long long)df, m_period * 1000.0);
+                }
+                else if (m_teiler > 1u)
+                {
+                    if (dz * 20u <= df && !slow) ++m_teilerRuhe; else m_teilerRuhe = 0;
+                    if (m_teilerRuhe >= m_teilerWarte)
+                    {   // ten quiet seconds: one step up again; when that does not hold, the next try comes later (20 s, 40 s, up to 5 minutes)
+                        --m_teiler; m_teilerSchlecht = 0; m_teilerRuhe = 0; m_teilerWarte = std::min(300, m_teilerWarte * 2); m_rasterPos = 0;
+                        std::fprintf(stderr, "[ts2gs] in-between frames: back to %u pictures a second\n", m_hz.load() / m_teiler);
+                    }
+                }
+            }
         }
-        if (!extra) batch.push_back(std::move(real));
+        const uint32_t hzE = std::max(61u, m_hz / (raster ? m_teiler : 1u));
+        const double schritt = std::min(1.0, std::max(0.25, 1.0 / (double(hzE) * pGitter)));   // logic frames per shown picture
+        float ts[5]; uint32_t nT = 0;
+        if (raster)
+        {
+            if (!(m_rasterPos > 0.0 && m_rasterPos <= 1.0)) m_rasterPos = schritt;
+            while (nT < 4u && m_rasterPos <= 1.02)
+            {
+                const bool voll = m_rasterPos >= 0.98;   // the real picture itself: nothing to draw again, and the grid starts from it
+                ts[nT++] = voll ? 1.f : float(m_rasterPos);
+                if (voll) { m_rasterPos = 1.0 + schritt; break; }
+                m_rasterPos += schritt;
+            }
+            m_rasterPos -= 1.0;
+        }
+        // pictures per logic frame: hz / 60 on average (144 Hz: 2, 2, 3, 2, 3 ... = 2.4), all but the last in between
+        m_cadence += double(m_hz) * m_period;
+        uint32_t pics = raster ? nT : std::max(2u, std::min(4u, uint32_t(m_cadence)));
+        if (!raster) m_cadence = std::min(1.0, std::max(0.0, m_cadence - double(pics)));
+        bool nurEcht = false;
+        if (!raster && zuViel) pics = std::min(pics, 2u);
+        if (slower && load > 0.3) { pics = 1u; nurEcht = true; }
+        if (!plan.ok)
+        {
+            pics = 1u; nurEcht = true; m_statCut += !ohnePlan && !leerJob;
+            static int told = 0; if (!ohnePlan && !leerJob && told < 40) { ++told; std::fprintf(stderr, "[ts2gs] in-between frames: another scene or a jump of the camera at VBlank %llu (%.0f %% known), only the real picture\n", (unsigned long long)g_ps2xDetVsync.load(std::memory_order_relaxed), 100.0 * plan.known); }
+        }   // p57: the two frames do not show the same scene (camera cut): only the real picture
+        else for (int i = 0; i < 5; ++i) m_statParts[i] += uint64_t(plan.parts[i]);
+        if (raster)
+        {   // no in-between picture this time: the real one alone, and the grid starts from it
+            if (nurEcht || !nT) { nT = 1u; ts[0] = 1.f; m_rasterPos = schritt; }
+            pics = nT;
+        }
+        else { nT = 0; for (uint32_t k = 1; k < pics; ++k) ts[nT++] = extra ? 1.f + float(k) / float(pics) : float(k) / float(pics); }
+        uint32_t n = 0; for (uint32_t k = 0; k < nT; ++k) n += ts[k] != 1.f;   // pictures to draw
+        m_statIb += n; if (raster ? (nurEcht || m_teiler > 1u) : pics < uint32_t(std::max(2.0, double(m_hz) * m_period))) ++m_statThrottled;
+        // grid (p72): every picture is due at its own moment and goes to the pacing thread as soon as it is drawn (with two in one logic frame the
+        // first one used to wait for the second). The delay follows what the first picture of a frame needs on this machine (m_latNeed).
+        const double rMin = rasterMin(hzE), latR = std::min(1.1 * m_period, std::max(0.5 * m_period, m_latNeed.load(std::memory_order_relaxed) + 0.001));
+        const auto sek = [](double x) { return std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(x)); };
+        bool erstes = true;
+        const auto raus = [&](Shown &&x)
+        {
+            x.due = m_job.takt + sek(latR + m_period * (double(x.t) - rMin)); x.inhalt = m_job.takt + sek(m_period * (double(x.t) - 1.0));
+            x.nullpunkt = m_job.takt + sek(m_period * (double(x.t) - rMin));
+            {
+                std::lock_guard<std::mutex> l(m_showMx);
+                if (erstes) while (!m_show.empty() && m_show.back().due >= x.due) { dropShown(m_show.back()); m_show.pop_back(); ++m_statDropped; ++m_dropAll; }
+                m_show.push_back(std::move(x));
+            }
+            erstes = false; m_showCv.notify_one();
+        };
+        Shown real; real.sub = j0; const bool realDa = !raster && pictureOut(m_snapBuf[m_job.snapEnd], C, real); real.t = 1.f;
+        if (extra && realDa) batch.push_back(std::move(real));
+        uint32_t nr = 0;
+        for (uint32_t k = 0; k < nT; ++k)
+        {
+            const float t = ts[k];
+            if (raster && t == 1.f) { Shown sh; sh.sub = j0; sh.nr = int(++nr); if (pictureOut(m_snapBuf[m_job.snapEnd], C, sh)) raus(std::move(sh)); continue; }
+            const auto q0 = std::chrono::steady_clock::now();
+            m_mid.copyStateFrom(m_snapBuf[m_job.snapStart]);
+            const auto q1 = std::chrono::steady_clock::now();
+            replay(m_mid, C, &plan, t);
+            const auto q2 = std::chrono::steady_clock::now();
+            Shown sh; sh.sub = j0; sh.t = t; sh.nr = int(++nr) + (raster ? 0 : 1); if (pictureOut(m_mid, C, sh)) { if (raster) raus(std::move(sh)); else batch.push_back(std::move(sh)); }
+            if (hzProf()) { m_prof[2] += std::chrono::duration<double, std::milli>(q1 - q0).count(); m_prof[3] += std::chrono::duration<double, std::milli>(q2 - q1).count(); m_prof[4] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - q2).count(); }
+        }
+        if (!extra && realDa) batch.push_back(std::move(real));
         // spread evenly over one logic frame, the real one last (late: from now on)
         const auto now = std::chrono::steady_clock::now();
         // fixed delay after the logic frame (60 % of one) so every batch starts at the same point of its frame;
         // a batch that is drawn later than that starts at once
         const auto lat = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(extra ? 0.0 : m_period * 0.6));
         const auto base = std::max(m_job.t0 + lat, now);
+        if (!raster)
         {
             std::lock_guard<std::mutex> l(m_showMx);
-            const auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(m_period / double(batch.size())));
-            m_statDropped += m_show.size();
-            m_show.clear();
-            for (size_t i = 0; i < batch.size(); ++i) { batch[i].due = base + step * int(i); m_show.push_back(std::move(batch[i])); }
+            const auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(m_period / double(std::max<size_t>(1, batch.size()))));
+            // 22 Dec 2026 (code review + j5198: 144 Hz gave 119.9 pictures/s in a match, "dropped 241" per 10 s): a batch is spread
+            // over one logic frame starting 60 % into it, so with three pictures the last one is due 27 % into the NEXT frame;
+            // the next batch then threw it away although its time had not come yet. Pictures still due before the new batch
+            // starts are kept and shown first (they are older, the order stays). TS2_GS_HZ_KEEP=0 = drop them as before.
+            static const bool keep = [] { const char *e = std::getenv("TS2_GS_HZ_KEEP"); return !(e && *e == '0'); }();
+            if (keep) { while (!m_show.empty() && m_show.back().due >= base) { dropShown(m_show.back()); m_show.pop_back(); ++m_statDropped; ++m_dropAll; } }
+            else { m_statDropped += m_show.size(); for (Shown &x : m_show) dropShown(x); m_show.clear(); }
+            for (size_t i = 0; i < batch.size(); ++i) { batch[i].inhalt = m_job.t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(m_period * (double(batch[i].t) - 1.0)));
+                batch[i].due = base + step * int(i); m_show.push_back(std::move(batch[i])); }
         }
         m_showCv.notify_one();
         m_statPlans++; m_statMatched += st.matched; m_statPrims += C.prims.size(); m_statPlanMs += double(st.blended) / 1000.0;
-        const double drawMs = std::chrono::duration<double, std::milli>(now - j0).count();
-        m_statDrawMs += drawMs;
+        double drawMs = std::chrono::duration<double, std::milli>(now - j0).count();
+        if (m_hzDirect.load(std::memory_order_relaxed) == 1) drawMs = std::max(drawMs, m_hzGpuMs.load(std::memory_order_relaxed) * double(pics));   // p56: nobody waits here any more, the GPU time counts
+        m_statDrawMs += drawMs; m_drawRoh = m_drawRoh * 0.95 + drawMs * 0.05;
         if (n) m_drawEma = m_drawEma * 0.95 + drawMs * double(std::max(2u, uint32_t(m_hz * m_period + 0.5)) - 1u) / double(n) * 0.05;   // as if at full rate
         else m_drawEma *= 0.995;   // none drawn: try again now and then
         m_statLateMs += std::chrono::duration<double, std::milli>(j0 - m_job.t0).count();
+        // 23 Dec 2026 (Steam Deck, 2x at 90 Hz: 581 of 585 in-between pictures came too late and were thrown away, the window got 58 pictures a
+        // second instead of 60): when two thirds of them never reach the window for three seconds, they only cost time. Pause them like above.
+        m_ibFenster += n;
+        if (++m_fensterN >= 180u)
+        {
+            const uint64_t weg = m_dropAll.load(std::memory_order_relaxed) - m_dropStand;
+            if (m_ibFenster >= 90u && weg * 3u >= uint64_t(m_ibFenster) * 2u && load > 0.95) m_hzNutzlos = true;
+            m_fensterN = 0; m_ibFenster = 0; m_dropStand += weg;
+        }
         for (int i = 0; i < 3; ++i) m_statRuns[i] += st.runs[i];
         if (m_statPlans % 600u == 0u)
         {
@@ -912,22 +1328,64 @@ private:
                          (unsigned long long)m_statPlans, 100.0 * double(m_statMatched) / double(std::max<uint64_t>(1, m_statPrims)), m_period * 1000.0,
                          m_statPlanMs / 600.0, m_statStepMs / 600.0, m_statLateMs / 600.0, m_statDrawMs / 600.0, m_statRuns[0] / 600.0, m_statRuns[1] / 600.0, m_statRuns[2] / 600.0, double(m_statPrims) / 600.0);
             m_statRuns[0] = m_statRuns[1] = m_statRuns[2] = 0;
+            if (hzProf()) { std::fprintf(stderr, "[ts2gs] in-between pictures, ms per logic frame: moving the primitives %.2f, drawing them %.2f, copy of the memory %.2f, whole replay %.2f, picture out %.2f\n", m_prof[0] / 600.0, m_prof[1] / 600.0, m_prof[2] / 600.0, m_prof[3] / 600.0, m_prof[4] / 600.0); for (double &v : m_prof) v = 0; }
+            {
+                uint64_t all = 0; for (uint64_t v : m_statParts) all += v; const double g = 100.0 / double(std::max<uint64_t>(1, all));
+                std::fprintf(stderr, "[ts2gs] in-between plan: stands still %.1f %%, with the camera %.1f %%, rigid parts %.1f %%, own corners %.1f %%, no partner %.1f %%, camera cuts %llu\n",
+                             g * double(m_statParts[0]), g * double(m_statParts[1]), g * double(m_statParts[2]), g * double(m_statParts[3]), g * double(m_statParts[4]), (unsigned long long)m_statCut);
+                for (uint64_t &v : m_statParts) v = 0;
+                m_statCut = 0;
+            }
             m_statPlanMs = m_statStepMs = m_statDrawMs = m_statLateMs = 0; m_statMatched = m_statPrims = 0;
         }
         m_job.A.reset(); m_job.st.reset();
     }
     struct Job
     {
-        bool active = false; std::shared_ptr<IFrame> A, C; std::shared_ptr<ts2gs::InterpStats> st; std::future<ts2gs::InterpPlan> plan;
-        int snapStart = 0, snapEnd = 1; std::chrono::steady_clock::time_point t0;
+        bool active = false, leer = false; std::shared_ptr<IFrame> A, C; std::shared_ptr<ts2gs::InterpStats> st; std::future<ts2gs::InterpPlan> plan;
+        int snapStart = 0, snapEnd = 1; std::chrono::steady_clock::time_point t0, takt;
     };
-    struct Shown { std::vector<uint8_t> px; uint32_t w = 0, h = 0; std::chrono::steady_clock::time_point due; };
+    struct Shown { std::vector<uint8_t> px; uint32_t w = 0, h = 0; std::chrono::steady_clock::time_point due; int ring = -1, nr = 1; float t = 1.f; std::chrono::steady_clock::time_point sub, inhalt{}, nullpunkt{}; };   // inhalt: the moment of the game the picture shows
+    // p56: finished pictures wait here on the GPU until they are due. state: 0 free (drawing thread may fill it), 1 waiting or being shown
+    struct HzOut { ts2gs::GpuGs::OutBuf b; std::atomic<int> state{0}; };
+    HzOut m_hzOut[12]; std::atomic<int> m_hzDirect{0};   // 1 = the ring is in use (set by the pacing thread once it has its context)
+    uint64_t m_statParts[5] = {0, 0, 0, 0, 0}, m_statCut = 0;   // p57
+    std::atomic<double> m_hzGpuMs{0.0}; std::atomic<uint64_t> m_hzNoRing{0};
+    void dropShown(Shown &x) { if (x.ring >= 0) { m_hzOut[x.ring].state.store(0, std::memory_order_release); x.ring = -1; } }
+    bool pictureOut(ts2gs::GpuGs &g, const IFrame &f, Shown &sh)
+    {
+        if (m_hzDirect.load(std::memory_order_acquire) != 1) { readOut(g, f, sh.px, sh.w, sh.h); return true; }
+        int k = -1; for (int i = 0; i < 12; ++i) if (m_hzOut[i].state.load(std::memory_order_acquire) == 0) { k = i; break; }
+        if (k < 0) { m_hzNoRing.fetch_add(1, std::memory_order_relaxed); return false; }
+        const uint64_t geo = m_dispGeom.load();
+        uint32_t w = uint32_t(geo >> 48), h = uint32_t((geo >> 32) & 0xFFFF); if (w < 64u || h < 64u) { w = 512u; h = 448u; }
+        const uint32_t fbw = m_dispFbw.load() ? m_dispFbw.load() : (f.fbw ? f.fbw : 8u);
+        if (sh.sub == std::chrono::steady_clock::time_point{}) sh.sub = std::chrono::steady_clock::now();
+        if (!g.presentToBuf(f.psm, f.fbp << 5, fbw, uint32_t((geo >> 16) & 0xFFFF), uint32_t(geo & 0xFFFF), w, h, m_hzOut[k].b)) return false;
+        sh.w = m_hzOut[k].b.w; sh.h = m_hzOut[k].b.h; sh.ring = k; m_hzOut[k].state.store(1, std::memory_order_release);
+        return true;
+    }
+    // pacing thread: the GPU is done with the picture (called as soon as it is the next one, so the wait is over before it is due)
+    void waitRing(Shown &sh)
+    {
+        auto &b = m_hzOut[sh.ring].b;
+        if (!b.fence) return;
+        const auto st = ts2gs::glClientWaitSync(b.fence, 0, 0);
+        if (st != 0x911A /* ALREADY_SIGNALED */) ts2gs::glClientWaitSync(b.fence, 0x1u, 100000000ull);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sh.sub).count() / double(std::max(1, sh.nr));   // GPU time per picture: it is the nr-th one handed over since sub
+        ts2gs::glDeleteSync(b.fence); b.fence = nullptr;
+        if (st != 0x911A) { const double a = m_hzGpuMs.load(std::memory_order_relaxed); m_hzGpuMs.store(a <= 0.0 ? ms : a * 0.95 + ms * 0.05, std::memory_order_relaxed); }
+        else m_hzGpuMs.store(m_hzGpuMs.load(std::memory_order_relaxed) * 0.995, std::memory_order_relaxed);
+    }
     void pace()
     {
         
 #if !defined(_WIN32)
             pthread_setname_np(pthread_self(), "ts2gs-hz");
 #endif
+        if (ts2gs::glPaceCtx().makeCurrent && ts2gs::glPaceCtx().makeCurrent())
+        { m_hzDirect.store(1, std::memory_order_release); std::fprintf(stderr, "[ts2gs] in-between frames: finished pictures stay on the GPU, own context for the pacing thread\n"); }
+        else std::fprintf(stderr, "[ts2gs] in-between frames: no second context, pictures go through the CPU as before\n");
 
         for (;;)
         {
@@ -936,23 +1394,74 @@ private:
                 std::unique_lock<std::mutex> l(m_showMx);
                 m_showCv.wait(l, [this] { return m_showQuit || !m_show.empty(); });
                 if (m_showQuit) return;
+                {   // p57: behind (the window or the way over the CPU is too slow for this rate): the picture that is due now, not the old ones
+                    const auto t = std::chrono::steady_clock::now();
+                    while (m_show.size() > 1 && m_show[1].due <= t) { dropShown(m_show.front()); m_show.pop_front(); ++m_statDropped; ++m_dropAll; m_fertigAll.fetch_add(1, std::memory_order_relaxed); m_spaetAll.fetch_add(1, std::memory_order_relaxed); }
+                }
                 const auto due = m_show.front().due;
+                if (m_show.front().ring >= 0)
+                {   // p56: taken out at once, so nobody drops it any more; the GPU's end is waited for here, then the due time
+                    sh = std::move(m_show.front()); m_show.pop_front();
+                    l.unlock(); waitRing(sh);
+                    if (sh.nullpunkt != std::chrono::steady_clock::time_point{})
+                    {
+                        m_fertigAll.fetch_add(1, std::memory_order_relaxed); if (std::chrono::steady_clock::now() - due > std::chrono::microseconds(1500)) m_spaetAll.fetch_add(1, std::memory_order_relaxed);   // p72: the delay this picture would have needed to be in time; rises at once, falls slowly
+                        const double d = std::chrono::duration<double>(std::chrono::steady_clock::now() - sh.nullpunkt).count(), a = m_latNeed.load(std::memory_order_relaxed);
+                        if (d > 0.0 && d < 0.05) m_latNeed.store(d > a ? a + (d - a) * 0.3 : a - (a - d) * 0.003, std::memory_order_relaxed);
+                    }
+                    l.lock();
+                    if (m_showCv.wait_until(l, due, [this] { return m_showQuit; })) return;
+                }
+                else
+                {
                 if (m_showCv.wait_until(l, due, [this] { return m_showQuit; })) return;
                 if (m_show.empty() || m_show.front().due != due) continue;   // replaced by a newer batch meanwhile
                 sh = std::move(m_show.front()); m_show.pop_front();
+                }
+            }
+            {   // TS2_GS_HZ_LOG=n (tests): the first n pictures after TS2_GS_HZ_LOG_TICK: when shown and which moment of the game they show, in ms
+                static std::atomic<long> rest{[] { const char *e = std::getenv("TS2_GS_HZ_LOG"); return e ? std::atol(e) : 0L; }()};
+                static const uint64_t ab = [] { const char *e = std::getenv("TS2_GS_HZ_LOG_TICK"); return e ? std::strtoull(e, nullptr, 10) : 0ull; }();
+                if (rest.load(std::memory_order_relaxed) > 0 && g_ps2xDetVsync.load(std::memory_order_relaxed) >= ab && rest.fetch_sub(1) > 0)
+                {
+                    static const auto n0 = std::chrono::steady_clock::now(); const auto ms = [](std::chrono::steady_clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+                    std::fprintf(stderr, "[hzlog] %.3f %.3f %.3f\n", ms(std::chrono::steady_clock::now() - n0), ms(sh.inhalt - n0), double(sh.t));
+                }
+            }
+            if (sh.ring >= 0)
+            {
+                auto &b = m_hzOut[sh.ring].b; const size_t bytes = size_t(b.w) * b.h * 4u; int k = -1;
+                static const bool dumpAn = std::getenv("TS2_GS_HZ_DUMP") != nullptr;
+                if (ts2gs::sharedReadyFn() && !dumpAn) k = m_gpu.outToShared(b);
+                if (k >= 0)
+                {
+                    ts2gs::sharedReadyFn()(k, int(b.w), int(b.h));
+                    healthShown().fetch_add(1, std::memory_order_relaxed); m_shownCount.fetch_add(1, std::memory_order_relaxed);
+                    lastShownMs().store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+                    dropShown(sh); continue;
+                }
+                sh.px.resize(bytes); ts2gs::glGetNamedBufferSubData(b.buf, 0, std::ptrdiff_t(bytes), sh.px.data());
+                dropShown(sh);   // the way over the CPU from here on, on this thread
             }
             static const char *dump = std::getenv("TS2_GS_HZ_DUMP");   // tests: 12 shown pictures from TS2_GS_HZ_DUMP_FROM (3000) as PPM
             if (dump && sh.w)
             {
-                static uint64_t n = 0; ++n;
-                static const uint64_t from = [] { const char *e = std::getenv("TS2_GS_HZ_DUMP_FROM"); return e ? std::strtoull(e, nullptr, 10) : 3000ull; }();
-                if (n >= from && n < from + 12)
+                static uint64_t n = 0;
+                {   // TS2_GS_HZ_DUMP_TICK=<VBlank>: counted from there (tests with inputs by VBlank), then TS2_GS_HZ_DUMP_FROM is not used
+                    static const uint64_t tick = [] { const char *e = std::getenv("TS2_GS_HZ_DUMP_TICK"); return e ? std::strtoull(e, nullptr, 10) : 0ull; }();
+                    if (tick) { static uint64_t c = 0; n = g_ps2xDetVsync.load(std::memory_order_relaxed) >= tick ? ++c : 0ull; } else ++n;
+                }
+                static const uint64_t from = [] { const char *e = std::getenv("TS2_GS_HZ_DUMP_FROM"); return e ? std::strtoull(e, nullptr, 10) : std::getenv("TS2_GS_HZ_DUMP_TICK") ? 1ull : 3000ull; }();
+                static const uint64_t cnt = [] { const char *e = std::getenv("TS2_GS_HZ_DUMP_N"); return e ? std::strtoull(e, nullptr, 10) : 12ull; }();
+                if (n >= from && n < from + cnt)
                 {
                     char nm[512]; std::snprintf(nm, sizeof nm, "%s/hz_%05llu.ppm", dump, (unsigned long long)n);
                     if (std::FILE *o = std::fopen(nm, "wb"))
                     {
                         std::fprintf(o, "P6\n%u %u\n255\n", sh.w, sh.h);
-                        for (size_t i = 0; i < size_t(sh.w) * sh.h; ++i) std::fwrite(&sh.px[i * 4], 1, 3, o);
+                        static std::vector<uint8_t> rgb; rgb.resize(size_t(sh.w) * sh.h * 3u);
+                        for (size_t i = 0, e = size_t(sh.w) * sh.h; i < e; ++i) { rgb[i * 3] = sh.px[i * 4]; rgb[i * 3 + 1] = sh.px[i * 4 + 1]; rgb[i * 3 + 2] = sh.px[i * 4 + 2]; }
+                        std::fwrite(rgb.data(), 1, rgb.size(), o);
                         std::fclose(o);
                     }
                 }
@@ -965,7 +1474,63 @@ private:
             }
         }
     }
-    uint32_t m_hz = 0;
+    // 22 Dec 2026 (GTX 1050 laptop, w035: 165 Hz in the menu gave 38.6 pictures/s and the game ran at 31 instead of 60
+    // logic frames per second): fewer in-between pictures were already drawn under load, but the machinery itself (memory
+    // state copy at every frame boundary 10 ms, read-out and plan 13 ms on that card) stayed on, so the game stayed slow.
+    // Now the in-between frames PAUSE completely when the game cannot hold 60 with them: m_hz goes to 0 and the normal
+    // 60 Hz path takes over (as if they were off). They are tried again 30 s, 90 s and 300 s later, and 10 s after a
+    // change between menu and level; after three failed tries the pause holds until that changes. TS2_GS_HZ_AUTO=0 = off.
+    std::atomic<uint32_t> m_hz{0};
+    bool m_hzNutzlos = false; uint32_t m_fensterN = 0, m_ibFenster = 0; uint64_t m_dropStand = 0; std::atomic<uint64_t> m_dropAll{0};   // most in-between pictures come too late
+    std::vector<std::future<ts2gs::InterpPlan>> m_planRest; uint32_t m_ueberN = 0, m_ueberF = 0; double m_planEma = 2.0;   // p73: plans that were not ready in time
+    double m_verlMs = 0; int m_verlN = 0; uint32_t m_teiler = 1; int m_teilerN = 0, m_teilerF = 0, m_teilerSchlecht = 0, m_teilerRuhe = 0, m_teilerWarte = 10;   // p72
+    std::atomic<uint64_t> m_fertigAll{0}, m_spaetAll{0}; uint64_t m_fertigStand = 0, m_spaetStand = 0;
+    uint32_t m_hzWant = 0; int m_hzSlowN = 0, m_hzTries = 0; bool m_hzSkipFirst = false, m_hzMenuAt = false, m_hzTold = false;
+    std::chrono::steady_clock::time_point m_hzRetryAt{}, m_hzSeit = std::chrono::steady_clock::now(); int m_hzVers[2] = {0, 0};
+    static bool hzAuto() { static const bool on = [] { const char *e = std::getenv("TS2_GS_HZ_AUTO"); return !(e && *e == '0'); }(); return on; }
+    void hzPause(std::chrono::steady_clock::time_point now)
+    {
+        if (m_job.active) { if (m_job.plan.valid()) m_planRest.push_back(std::move(m_job.plan)); m_job.active = false; }   // (p73: not waited for)
+        m_ifCur = IFrame{}; m_ifPrev.reset(); m_haveSnap = false;
+        { std::lock_guard<std::mutex> l(m_showMx); for (Shown &x : m_show) dropShown(x); m_show.clear(); }
+        const bool menu = ts2gs::GpuGs::menuHint().load(std::memory_order_relaxed);
+        // 24 Dec 2026 (p73, GTX 1050: 20 tries in three minutes, every step between menu and level began a new count): menu and level each keep their own
+        // count of failed tries; it starts again only after the in-between frames held for 30 seconds there.
+        if (now - m_hzSeit > std::chrono::seconds(30)) m_hzVers[menu] = 0;
+        m_hzMenuAt = menu; m_hzTries = m_hzVers[menu]++;
+        static const int waitS[3] = {30, 90, 300};
+        const int w = m_hzTries < 3 ? waitS[m_hzTries] : 0;
+        m_hzRetryAt = w ? now + std::chrono::seconds(w) : std::chrono::steady_clock::time_point::max();
+        ++m_hzTries;
+        std::fprintf(stderr, "[ts2gs] in-between frames paused: %s (%.0f logic frames per second, %.1f ms each). %s\n",
+                     m_hzNutzlos ? "most of them were ready too late to be shown" : "with them the game got slower", 1.0 / std::max(1e-3, m_period), m_period * 1000.0, w ? (w == 30 ? "Next try in 30 s." : w == 90 ? "Next try in 90 s." : "Next try in 300 s.") : "No more tries until the game changes between menu and level.");
+        if (!m_hzTold && ts2gs::textFn()) { m_hzTold = true; ts2gs::textFn()(11, "In-between frames paused: this graphics card is too slow for them here."); }
+        m_hzSlowN = 0; m_hzNutzlos = false; m_fensterN = 0; m_ibFenster = 0; m_hz = 0; hzState().store(2); interpOn().store(false);
+    }
+    void hzMaybeResume()
+    {   // on the GL thread between jobs, only while paused
+        const auto now = std::chrono::steady_clock::now();
+        const bool menu = ts2gs::GpuGs::menuHint().load(std::memory_order_relaxed);
+        if (menu != m_hzMenuAt)
+        {
+            m_hzMenuAt = menu; m_hzTries = m_hzVers[menu]; static const int warte[4] = {10, 30, 90, 300};
+            m_hzRetryAt = now + std::chrono::seconds(warte[std::min(m_hzTries, 3)]);
+        }
+        if (now < m_hzRetryAt) return;
+        m_ifCur = IFrame{}; m_ifPrev.reset(); m_haveSnap = false; m_job.active = false;
+        m_cadence = 0; m_rasterPos = 0; m_period = 1.0 / 60.0; m_drawEma = 0; m_drawRoh = 0; m_hzSlowN = 0; m_verlN = 0; m_verlMs = 0; m_ueberN = m_ueberF = 0; m_teiler = 1; m_teilerN = 0; m_teilerF = 0; m_teilerSchlecht = 0; m_teilerRuhe = 0; m_lastBoundary = now; m_hzNutzlos = false; m_fensterN = 0; m_ibFenster = 0; m_dropStand = m_dropAll.load(std::memory_order_relaxed);
+        // 22 Dec 2026 (code review): while paused the big direct path ran (2x and up, FSR, effects) and left a shared slot and
+        // two read-back slots pending. The 1x branch that runs from now on never looks at them, so at the NEXT pause the direct
+        // path found them again and handed a picture from before this retry to the window for one frame. Dropped here; the
+        // direct path starts its ring from scratch (same state as at the very first frame).
+        m_shSlot = -1; m_pres[0] = m_pres[1] = -1; m_presDim[0] = m_presDim[1] = m_presDim[2] = m_presDim[3] = 0; m_bigPtr = nullptr; m_bigBytes = 0;
+        m_hzSkipFirst = true;   // recording starts in the middle of a logic frame: that first, incomplete one is not used for in-betweens
+        m_hz = m_hzWant; hzState().store(1); interpOn().store(true); m_hzSeit = now;
+        std::fprintf(stderr, "[ts2gs] in-between frames: trying again (try %d)\n", m_hzTries + 1);
+    }
+public:
+    static std::atomic<int> &hzState() { static std::atomic<int> s{0}; return s; }   // 0 = off, 1 = on, 2 = paused (too slow)
+private:
     IFrame m_ifCur; std::shared_ptr<IFrame> m_ifPrev;
     ts2gs::GpuGs m_snapBuf[2], m_mid;   // memory states at logic frame starts (ping-pong); scratch for in-between frames
     int m_snapCur = 0; bool m_haveSnap = false;
@@ -985,11 +1550,36 @@ private:
     std::atomic<uint64_t> m_koopDropped{0};   // primitives of hidden co-op views not drawn (Submit)
     std::vector<GSPrimitiveBatch> m_batchBuf;
     std::vector<GSPrimitiveBatch> m_stage;   // parse thread only (see Submit)
+    std::vector<ClutCmd> m_stageClut;        // parse thread only: palette loads between the staged primitives
+    std::vector<ClutCmd> m_batchClut;        // guarded by m_mx: palette loads between the primitives of m_batchBuf
+    bool m_kick = false;                     // guarded by m_mx: new primitives for an idle GL thread
+    bool m_jobWait = false;                  // guarded by m_mx: the GL thread waits with in-between pictures pending
     bool m_quit = false, m_ok = false, m_waiting = false, m_urgent = false;
     mutable std::recursive_mutex m_mirrorMx;
     std::atomic<double> m_waitMs{0.0}; double m_statSub = 0, m_statFl = 0; uint64_t m_statPr = 0, m_statTe = 0; double m_statRaster = 0, m_statWait = 0; uint64_t m_statN = 0, m_statPasses = 0, m_statFills = 0;
     bool m_ownXfer = false; GSTransferSnapshot m_xfer{}; GSTransferCommand m_xferCmd{};
-    struct DlEntry { std::shared_future<void> ready; std::vector<uint8_t> bytes; bool fast = false; uint64_t key = 0; };
+    struct DlEntry { std::shared_future<void> ready; std::vector<uint8_t> bytes; bool fast = false; uint64_t key = 0;
+                     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(), tDone = t0; };   // asked for / bytes there (written before the promise is set)
+    // 22 Dec 2026 late (Steam Deck job 0168: at 2x the game waits 240 ms a second for 6 read-backs a second): every 10 s in which
+    // the waits were more than 50 ms a second, how many read-backs took the result of the same one a frame before and how many
+    // had none and waited for their own frame. Called with m_mirrorMx held.
+    void dlNote(bool own, double waitMs, double ageMs, double tookMs)
+    {
+        m_dlnAge += ageMs; m_dlnTook += tookMs; m_dlnTookMax = std::max(m_dlnTookMax, tookMs);
+        const auto now = std::chrono::steady_clock::now();
+        if (own) { ++m_dlnOwn; m_dlnOwnMs += waitMs; } else { ++m_dlnOld; m_dlnOldMs += waitMs; }
+        if (now - m_dlnT0 < std::chrono::seconds(10)) return;
+        static const bool always = std::getenv("TS2_GS_DLLOG") != nullptr;
+        if (m_dlnOwnMs + m_dlnOldMs > 500.0 || always)
+        {
+            const double n = double(std::max(1u, m_dlnOwn + m_dlnOld));
+            std::fprintf(stderr, "[ts2gs] read-backs, last 10 s: %u took the result of the same one before (waited %.0f ms in all), %u had none before and waited for their own (%.0f ms in all) | "
+                         "the one taken was %.1f ms old when the game asked, a read-back took %.1f ms from its start until its bytes were there (longest %.0f ms)\n",
+                         m_dlnOld, m_dlnOldMs, m_dlnOwn, m_dlnOwnMs, m_dlnAge / n, m_dlnTook / n, m_dlnTookMax);
+        }
+        m_dlnT0 = now; m_dlnOwn = m_dlnOld = 0; m_dlnOwnMs = m_dlnOldMs = 0.0; m_dlnAge = m_dlnTook = m_dlnTookMax = 0.0;
+    }
+    std::chrono::steady_clock::time_point m_dlnT0 = std::chrono::steady_clock::now(); uint32_t m_dlnOwn = 0, m_dlnOld = 0; double m_dlnOwnMs = 0.0, m_dlnOldMs = 0.0, m_dlnAge = 0.0, m_dlnTook = 0.0, m_dlnTookMax = 0.0;
     struct DlAsync { int slot; std::shared_ptr<DlEntry> entry; std::shared_ptr<std::promise<void>> done; };
     std::deque<DlAsync> m_dlAsync;   // GL thread only
     void pollDownloads(bool wait)
@@ -998,7 +1588,7 @@ private:
         {
             DlAsync &a = m_dlAsync.front();
             if (!m_gpu.downloadPoll(a.slot, a.entry->bytes, wait)) return;
-            a.entry->fast = true; a.done->set_value();
+            a.entry->fast = true; a.entry->tDone = std::chrono::steady_clock::now(); a.done->set_value();
             m_dlAsync.pop_front();
             wait = false;
         }

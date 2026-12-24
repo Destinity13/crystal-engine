@@ -14,6 +14,63 @@ How to read this log: each entry says what was tried, how it was measured and wh
 
 ---
 
+## 24 Dec 2026
+
+### 🚀 The renderer of Crystal Cut 1.6.6
+
+One path for every graphics card, no shader list to prepare, no vendor rules. Specialised shaders are off everywhere and the rules for single drivers are gone.
+
+### ✅ In-between pictures: half of their cost was textures nobody had changed
+
+**Problem.** At 144, 165 and 240 Hz the motion was uneven although the PC had plenty of room. Measured alone on a quiet PC, 165 Hz at 3x: 30 % of the steps of a turning view were more than a third too long or too short.
+
+**Found.** Four timers inside an in-between picture: moving the primitives, drawing them, the copy of GS memory, handing the picture out. The last one took 2.4 ms per picture, more than the drawing itself. The renderer for in-between pictures threw away its decoded textures with every new memory state, so each picture decoded about 45 textures again, enlarged them 4x, built their mip levels and made GPU textures of them.
+
+**Fix.** The entries keyed by content are valid in any memory and stay (`TS2_GS_MIDTEX`, 160 MB, 0 = old way).
+
+**Measured.** Steps more than a third off, screen by screen: 144 Hz 35.8 % to 1.9 %, 165 Hz at 3x 36.7 % to 2.0 %, 240 Hz at 4x 19.0 % to 1.8 %. 1,162 pictures of 41 recordings, real and in-between, old way against new way: **0 different**.
+
+### ✅ On the grid of the screen
+
+The moments of the in-between pictures lie on the even grid of the display instead of equal parts of a logic frame. 90 Hz: 119 pictures made per second before, 89 now, steps off 35.0 % to 2.0 %.
+
+### ✅ The game does not wait for in-between pictures
+
+- A plan that is late is not waited for (Steam Deck outdoors: the game fell to 31 fps for two seconds). A plan that is nearly done is.
+- Read-backs the game waits for are looked at while in-between pictures are drawn: 31 ms to 2 ms of waiting per second at 165 Hz.
+- Too slow for the rate: an even half or third of it, or a pause after two seconds with growing breaks (10, 30, 90, 300 s).
+
+### ❌ A miss on the way
+
+The first version of "do not wait for a late plan" dropped finished work when two frames came close together: 240 Hz went from 19 % to 33 % bad steps. Found by measuring every rate alone, not in the candidate.
+
+### 🔧 The measuring tool was wrong
+
+The replay tool loaded the memory a recording starts with into the GPU, but not into the CPU copy that textures are recognised by. All textures of the same size looked the same to it: walls wore the sky, sparks were boxes. Both ways of drawing did it alike, so every comparison still passed. Seen by looking at the pictures, fixed, and all 41 recordings measured again with the right textures. The numbers here are the new ones.
+
+### ✅ New planner (`ts2gs_interp2.h`)
+
+One map of the camera for the whole building, exact in depth, taken from at least four fixed corners; weapons and moving parts follow their own corners. Weapons, walls and cuts no longer fall apart for a single picture.
+
+### ✅ Exact depth, targets and blending
+
+Depth range 0 to 1 (`glClipControl`): every one of the 16.7 million GS depth steps counts, before it was every 128th. Targets hold 8 bits per channel, colour times alpha is cut off like on the GS, targets are loaded by drawing instead of image stores. All ten story levels are at most 0.29 % of the pixels off the exact reference (anisotropic filter off), one match scene with many layers of smoke 1.1 %.
+
+### 📊 Steam Deck, 2x, 60 limit off, same routes, two runs each
+
+| Scene | 1.5.5 | 1.6.5 | 1.6.6 |
+|---|---|---|---|
+| Bot match | 105 | 162 | **207** |
+| Chicago | 114 | 171 | **226** |
+| Siberia | 127 | 127 | **196** |
+
+### ⏳ Open
+
+- The planner needs 7 to 9 ms per frame in Chicago on the Steam Deck, longer outdoors: Siberia runs mostly without in-between pictures at 90 Hz.
+- GTX 1050: too slow for in-between pictures in a bot match, they pause there.
+
+---
+
 ## 21 Dec 2026
 
 <img src="img/scoreboard-2026-12-21.svg" width="100%" alt="Scoreboard 20-21 Dec 2026: wins, fixes, misses, open bugs">

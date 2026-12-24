@@ -3,7 +3,13 @@
 layout(local_size_x = 64) in;
 layout(std430, binding = 6) readonly buffer Data { uint data[]; };
 layout(std430, binding = 7) buffer Temp { uint tmp[]; };
+// 21 Dec 2026 (Intel HD 630, Windows: "binding must be less than GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS (16)", every program failed): OpenGL
+// uses 0..15 only (binding 14 = the decoded textures there; the Vulkan layout keeps 17 buffers).
+#ifdef VULKAN
 layout(std430, binding = 16) buffer DecTex { uint decTex[]; };
+#else
+layout(std430, binding = 14) buffer DecTex { uint decTex[]; };
+#endif
 layout(std430, binding = 13) buffer OutPic { uint outPic[]; };   // 13 Dec: op 14 (display width resample)   // decoded static textures for the display samples (op 11)
 #ifdef VULKAN
 layout(push_constant) uniform PushP { uint P[16]; };

@@ -1,6 +1,6 @@
 // TS2 own renderer, hardware path (17 Dec 2026, OpenGL): keeps the hardware colour/depth targets and GS memory in step.
 // One thread = one PS2 pixel with all its samples (so the expansion of a word is never raced).
-//  P0 = 0: target -> GS memory (resolve), 1: GS memory -> target (upload)
+//  P0 = 0: target -> GS memory (resolve), 2/3: the shown picture, 4: a depth download (GS memory -> target: hw_load.frag)
 //  P1 psm P2 frame block P3 fbw P4 x0 P5 y0 P6 w P7 h P8 N | P9 zpsm P10 z block P11 depth used (1) | P12 colour used (1)
 //  P13 24-bit depth P14 resolve: sample 0 only (planes stay as they were, the target stays pending)
 // Colour target RGBA16F: rgb = value / 255, a = alpha / 128 (GS alpha, 0x80 = 1.0). Depth copy R32F: z * 2^-24 (PSMZ24, exact) or 2^-32.
@@ -8,37 +8,23 @@
 // HIRES) plane k = anti-aliasing sample k-1. HW_MS (multisampled targets, HW_SAMPLES per texel): a plane is the average of
 // the texel's samples (depth: the nearest), at 1x plane k is sample k-1.
 layout(local_size_x = 64) in;
+// 24 Dec 2026: the targets are read as textures here and written by nobody but the rasterizer (hw_load.frag loads them from GS memory).
 #ifdef HW_MS
-layout(rgba16f, binding = 0) uniform image2DMS rtCol;
-layout(r32f, binding = 1) uniform image2DMS rtZ;
+layout(binding = 4) uniform sampler2DMS rtCol;
+layout(binding = 5) uniform sampler2DMS rtDep;
 #else
-layout(rgba16f, binding = 0) uniform image2D rtCol;
-layout(r32f, binding = 1) uniform image2D rtZ;
+layout(binding = 4) uniform sampler2D rtCol;
+layout(binding = 5) uniform sampler2D rtDep;
 #endif
 uniform uint P[16];
 layout(std430, binding = 7) buffer Temp { uint tmp[]; };   // P0 = 2: the shown picture straight from the colour target
 uint packC(vec4 c) { const uvec4 u = uvec4(clamp(round(c * vec4(255.0, 255.0, 255.0, 128.0)), 0.0, 255.0)); return u.x | (u.y << 8) | (u.z << 16) | (u.w << 24); }
-vec4 unpackC4(uint v) { return vec4(float(v & 0xFFu), float((v >> 8) & 0xFFu), float((v >> 16) & 0xFFu), float(v >> 24)) / vec4(255.0, 255.0, 255.0, 128.0); }
 #ifdef HW_MS
-vec4 colAt(ivec2 t, int s) { if (s >= 0) return imageLoad(rtCol, t, s % HW_SAMPLES); vec4 c = vec4(0.0); for (int i = 0; i < HW_SAMPLES; ++i) c += imageLoad(rtCol, t, i); return c / float(HW_SAMPLES); }
-#ifdef HW_NOZC
-layout(binding = 5) uniform sampler2DMS rtDep;   // 18 Dec: depth read straight from the depth buffer (no R32F copy)
+vec4 colAt(ivec2 t, int s) { if (s >= 0) return texelFetch(rtCol, t, s % HW_SAMPLES); vec4 c = vec4(0.0); for (int i = 0; i < HW_SAMPLES; ++i) c += texelFetch(rtCol, t, i); return c / float(HW_SAMPLES); }
 float zAtT(ivec2 t, int s) { if (s >= 0) return texelFetch(rtDep, t, s % HW_SAMPLES).r; float z = 0.0; for (int i = 0; i < HW_SAMPLES; ++i) z = max(z, texelFetch(rtDep, t, i).r); return z; }
 #else
-float zAtT(ivec2 t, int s) { if (s >= 0) return imageLoad(rtZ, t, s % HW_SAMPLES).r; float z = 0.0; for (int i = 0; i < HW_SAMPLES; ++i) z = max(z, imageLoad(rtZ, t, i).r); return z; }
-#endif
-void colPut(ivec2 t, int s, vec4 c) { if (s >= 0) { imageStore(rtCol, t, s % HW_SAMPLES, c); return; } for (int i = 0; i < HW_SAMPLES; ++i) imageStore(rtCol, t, i, c); }
-void zPut(ivec2 t, int s, float z) { if (s >= 0) { imageStore(rtZ, t, s % HW_SAMPLES, vec4(z)); return; } for (int i = 0; i < HW_SAMPLES; ++i) imageStore(rtZ, t, i, vec4(z)); }
-#else
-vec4 colAt(ivec2 t, int s) { return imageLoad(rtCol, t); }
-#ifdef HW_NOZC
-layout(binding = 5) uniform sampler2D rtDep;   // 18 Dec: depth read straight from the depth buffer (no R32F copy)
+vec4 colAt(ivec2 t, int s) { return texelFetch(rtCol, t, 0); }
 float zAtT(ivec2 t, int s) { return texelFetch(rtDep, t, 0).r; }
-#else
-float zAtT(ivec2 t, int s) { return imageLoad(rtZ, t).r; }
-#endif
-void colPut(ivec2 t, int s, vec4 c) { imageStore(rtCol, t, c); }
-void zPut(ivec2 t, int s, float z) { imageStore(rtZ, t, vec4(z)); }
 #endif
 void main()
 {
@@ -70,6 +56,17 @@ void main()
         tmp[i] = sum.r | (sum.g << 8) | (sum.b << 16) | 0xFF000000u;
         return;
     }
+    if (P[0] == 4u)
+    {   // 23 Dec 2026: a GS download (local -> host) of 32-bit depth words straight from the depth buffer: the words op 9
+        // reads after a "sample 0 only" resolve, without the resolve. P1 psm P2 block P3 width P4 x0 P5 y0 P6 w P7 h P8 N,
+        // P9..P12 the pending box (x0 y0 x1 y1, inclusive). Inside the box the PS2 pixel is the centre texel, converted
+        // as the resolve converts it; outside it GS memory as it stands. Nothing is written to GS memory.
+        if (i >= P[6] * P[7]) return;
+        const uint x = P[4] + i % P[6], y = P[5] + i / P[6], N = max(P[8], 1u), c = N / 2u;
+        if (x >= P[9] && x <= P[11] && y >= P[10] && y <= P[12]) tmp[i] = uint(clamp(zAtT(ivec2(x * N + c, y * N + c), -1) * 4294967296.0, 0.0, 4294967040.0));
+        else tmp[i] = gsRead(P[1], P[2], P[3], x, y);
+        return;
+    }
     if (i >= P[6] * P[7]) return;
     const uint x = P[4] + i % P[6], y = P[5] + i / P[6], N = max(P[8], 1u), c = N / 2u;
     const bool col = P[12] != 0u, dep = P[11] != 0u;
@@ -81,7 +78,6 @@ void main()
 #else
     const bool grid = false;
 #endif
-    if (P[0] == 0u)
     {   // resolve: every plane, then sample 0 (the PS2 pixel) from the centre
         if (SSK > 1u && P[14] == 0u) g_forceExpand = true;
         for (uint k = 1u; k < (P[14] != 0u ? 1u : SSK); ++k)   // P14: sample 0 only (a CPU read-back needs the PS2 pixel, not the sub-pixels)
@@ -96,32 +92,5 @@ void main()
         const ivec2 t0 = ivec2(x * N + c, y * N + c);
         if (col) gsWrite(P[1], P[2], P[3], x, y, packC(colAt(t0, -1)));
         if (dep) gsWrite(P[9], P[10], P[3], x, y, uint(clamp(zAtT(t0, -1) * zsc, 0.0, zmax)));
-    }
-    else if (grid)
-    {   // upload at N x N: each texel from its plane (words without own samples give sample 0)
-        for (uint k = 1u; k <= N * N; ++k)
-        {
-            g_plane = SSK > 1u ? k : 0u; const ivec2 t = ivec2(x * N + (k - 1u) % N, y * N + (k - 1u) / N);
-            if (col) colPut(t, -1, unpackC4(gsRead(P[1], P[2], P[3], x, y)));
-            if (dep) zPut(t, -1, float(P[13] != 0u ? (gsRead(P[9], P[10], P[3], x, y) & 0xFFFFFFu) : gsRead(P[9], P[10], P[3], x, y)) / zsc);
-        }
-        g_plane = 0u;
-    }
-    else
-    {   // upload at 1x: multisampled = sample s from plane s+1, else the PS2 pixel itself
-        const ivec2 t = ivec2(x, y);
-#ifdef HW_MS
-        for (int s = 0; s < HW_SAMPLES; ++s)
-        {
-            g_plane = SSK > 1u ? 1u + uint(s) % (SSK - 1u) : 0u;
-            if (col) colPut(t, s, unpackC4(gsRead(P[1], P[2], P[3], x, y)));
-            if (dep) zPut(t, s, float(P[13] != 0u ? (gsRead(P[9], P[10], P[3], x, y) & 0xFFFFFFu) : gsRead(P[9], P[10], P[3], x, y)) / zsc);
-        }
-#else
-        g_plane = 0u;
-        if (col) colPut(t, -1, unpackC4(gsRead(P[1], P[2], P[3], x, y)));
-        if (dep) zPut(t, -1, float(P[13] != 0u ? (gsRead(P[9], P[10], P[3], x, y) & 0xFFFFFFu) : gsRead(P[9], P[10], P[3], x, y)) / zsc);
-#endif
-        g_plane = 0u;
     }
 }

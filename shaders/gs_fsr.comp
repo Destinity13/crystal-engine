@@ -5,7 +5,11 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, binding = 7) readonly buffer Src { uint src[]; };
 layout(std430, binding = 13) buffer Mid { uint mid[]; };
+#ifdef VULKAN
 layout(std430, binding = 14) writeonly buffer Dst { uint dst[]; };
+#else
+layout(std430, binding = 15) writeonly buffer Dst { uint dst[]; };   // (OpenGL: 14 holds the decoded textures, the output buffer is put on 15 for this pass)
+#endif
 #ifdef VULKAN
 layout(push_constant) uniform PushP { uint P[16]; };
 #else

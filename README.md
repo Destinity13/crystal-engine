@@ -7,7 +7,7 @@ The graphics heart of [Crystal Cut](https://github.com/Destinity13/TimeSplitters
 
 [![License](https://img.shields.io/badge/license-GPL--3.0-green?style=for-the-badge)](LICENSE)
 [![OpenGL](https://img.shields.io/badge/OpenGL-4.5-5586a4?style=for-the-badge&logo=opengl&logoColor=white)](#requirements)
-[![Ships in](https://img.shields.io/badge/ships%20in-Crystal%20Cut%201.6.5-e05d44?style=for-the-badge)](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.5)
+[![Ships in](https://img.shields.io/badge/ships%20in-Crystal%20Cut%201.6.6-e05d44?style=for-the-badge)](https://github.com/Destinity13/TimeSplitters-2-Native-Recomp-Windows-Linux-SteamDeck/releases/tag/v1.6.6)
 [![Discord](https://img.shields.io/badge/Discord-join%20us-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/2pG9a8HNSh)
 
 [What it is](#what-it-is) · [Latest](#latest) · [Numbers](#numbers) · [Engineering log](docs/ENGINEERING_LOG.md) · [How it works](#how-it-works) · [Inside the code](#inside-the-code) · [Roadmap](#roadmap) · [Credits](#credits)
@@ -34,6 +34,14 @@ Most PS2 recomps borrow an emulator's GS for that. It works, but it's a black bo
 <img src="docs/img/faces-old-vs-new.jpg" width="100%" alt="Faces up close: first own renderer and Crystal Engine's hardware path">
 
 ## Latest
+
+> **24 Dec 2026** · Crystal Cut 1.6.6 · full details: [Engineering log](docs/ENGINEERING_LOG.md)
+
+**In-between pictures, even at last.** Each one used to decode about 45 unchanged textures again. They keep them now: uneven steps at 165 Hz went from **37 % to 2 %**, at 240 Hz from 19 % to 1.8 %, with 0 different pictures in 1,162.
+
+**Steam Deck at 2x without the 60 limit:** bot match 207 fps (1.6.5: 162), Chicago 226 (171), Siberia 196 (127).
+
+**One path for every card.** No specialised shaders, no vendor rules, exact depth, 8-bit targets that stop at white like the GS.
 
 > **21 Dec 2026** · Crystal Cut 1.6.4 and 1.6.5 · full details: [Engineering log](docs/ENGINEERING_LOG.md)
 
@@ -137,7 +145,7 @@ flowchart LR
 | [`src/gs/gs_gpu_backend.h`](src/gs/gs_gpu_backend.h) | integration into a PS2Recomp runtime: GL thread, parser thread, fenced read-back rings, zero copy hand-over |
 | [`src/gs/ts2gs_vk.h`](src/gs/ts2gs_vk.h) | Vulkan back end of the compute path (SPIR-V built ahead of time) |
 | [`src/gs/ts2gs_repl*`](src/gs/) | texture replacement (texture packs) and texture dumping |
-| [`src/gs/ts2gs_interp.h`](src/gs/ts2gs_interp.h) · [`src/gs/gs_record_backend.h`](src/gs/gs_record_backend.h) | in-between frames, frame recording |
+| [`src/gs/ts2gs_interp2.h`](src/gs/ts2gs_interp2.h) · [`src/gs/ts2gs_interp.h`](src/gs/ts2gs_interp.h) · [`src/gs/gs_record_backend.h`](src/gs/gs_record_backend.h) | in-between frames, frame recording |
 | [`shaders/gs_common.glsl`](shaders/gs_common.glsl) | GS memory addressing (a 1:1 port of the PS2 page/block/column tables), formats, palettes |
 | [`shaders/gs_raster.comp`](shaders/gs_raster.comp) | the exact GS rasterizer (compute path) |
 | [`shaders/gs_hw_vert.glsl`](shaders/gs_hw_vert.glsl) · [`shaders/gs_hw_frag.glsl`](shaders/gs_hw_frag.glsl) | the hardware path: triangles, sprites, lines, points, GS texturing and fog |

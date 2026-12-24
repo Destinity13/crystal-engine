@@ -32,12 +32,34 @@ uniform float u_zs;       // 2^-24 for 24-bit depth (exact in a float), 2^-32 fo
 #else
 #define SETZ(v) gl_FragDepth = (v); o_z = gl_FragDepth
 #endif
+// GS alpha: 0x80 = 1.0 (blend factors use it unclamped on a float target). 23 Dec 2026: for Cd * (1 + C) the colour put out is C (As or
+// FIX), the blend unit multiplies it with the target (ts2gs_core.h hwBlendMap)
+vec4 outCol(uvec4 c, uint s)
+{
+    vec4 o = vec4(vec3(c.rgb) / 255.0, float(c.a) / 128.0);
+    const uint ar = S(s, 12u);
+#ifdef HW_MULSH
+    if ((S(s, 15u) & 8u) != 0u && (ar & 15u) == 8u && (ar & 0x10u) == 0u && ((ar >> 6) & 3u) != 0u && ((ar >> 6) & 3u) != 3u)
+    {   // Cs * C as the GS cuts it off (ts2gs_core.h hwMulOn)
+        o.rgb = vec3(min((c.rgb * ((ar & 0x20u) != 0u ? S(s, 13u) & 0xFFu : c.a)) >> 7, uvec3(255u))) / 255.0; return o;
+    }
+#endif
+    if ((S(s, 15u) & 8u) != 0u && (ar & 0xDFu) == 0x49u) o.rgb = vec3((ar & 0x20u) != 0u ? float(S(s, 13u) & 0xFFu) / 128.0 : o.a);
+    return o;
+}
 void main()
 {
     const uint p = v_p, s = pu(p, 1u);
     const float px = gl_FragCoord.x / u_scale, py = gl_FragCoord.y / u_scale;
     const int ix = int(floor(px)), iy = int(floor(py));
     if (ix < int(S(s, 7u)) || ix > int(S(s, 8u)) || iy < int(S(s, 9u)) || iy > int(S(s, 10u))) discard;   // GS scissor
+#ifdef HW_FBFETCH
+    if (u_date != 0u)
+    {   // destination alpha test, on the copy of the target taken right before this draw
+        const uint da = uint(clamp(round(texelFetch(u_fb, ivec2(gl_FragCoord.xy), 0).a * 128.0), 0.0, 255.0));
+        if (((da & 0x80u) != 0u) != (u_date == 2u)) discard;
+    }
+#endif
     if ((HWK_MASK & 12) != 0 && ((HWK_MASK & 3) == 0 || pu(p, 0u) >= 2u))
     {   // 17 Dec 2026: point (flat) or line (kind 3: position along the major axis at this fragment, smooth at full resolution)
         uvec4 c; uint z, fog;
@@ -56,7 +78,7 @@ void main()
         }
         { const bool ap = alphaPass(S(s, 11u), c.a); if (u_atMode == 1u ? !ap : u_atMode == 2u ? ap : (!ap && ((S(s, 11u) >> 12) & 3u) == 0u)) discard; }
         SETZ(float(z) * u_zs);
-        o_col = vec4(vec3(c.rgb) / 255.0, float(c.a) / 128.0);
+        o_col = outCol(c, s);
         return;
     }
     if ((HWK_MASK & 2) != 0 && ((HWK_MASK & 1) == 0 || pu(p, 0u) != 0u))
@@ -70,7 +92,7 @@ void main()
         }
         { const bool ap = alphaPass(S(s, 11u), c.a); if (u_atMode == 1u ? !ap : u_atMode == 2u ? ap : (!ap && ((S(s, 11u) >> 12) & 3u) == 0u)) discard; }
         SETZ(float(z) * u_zs);
-        o_col = vec4(vec3(c.rgb) / 255.0, float(c.a) / 128.0);
+        o_col = outCol(c, s);
         return;
     }
 #if (HWK_MASK & 1) == 0
@@ -99,6 +121,6 @@ void main()
     }
     { const bool ap = alphaPass(S(s, 11u), c.a); if (u_atMode == 1u ? !ap : u_atMode == 2u ? ap : (!ap && ((S(s, 11u) >> 12) & 3u) == 0u)) discard; }   // alpha test
     SETZ(float(zAt(p, w0, w1, w2)) * u_zs);
-    o_col = vec4(vec3(c.rgb) / 255.0, float(c.a) / 128.0);   // GS alpha: 0x80 = 1.0 (blend factors use it unclamped on a float target)
+    o_col = outCol(c, s);
 #endif
 }
